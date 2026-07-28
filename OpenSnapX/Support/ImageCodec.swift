@@ -14,6 +14,7 @@ enum ImageCodec {
         quality: Double = 0.9,
         dpi: Double? = nil
     ) throws -> Data {
+        let quality = min(max(quality, 0.1), 1)
         let data = NSMutableData()
         let type = format == .png ? UTType.png.identifier : UTType.jpeg.identifier
         guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else {
@@ -37,6 +38,7 @@ enum ImageCodec {
         quality: Double = 0.9,
         dpi: Double? = nil
     ) throws {
+        let quality = min(max(quality, 0.1), 1)
         let type = format == .png ? UTType.png.identifier : UTType.jpeg.identifier
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
             throw OpenSnapXError.captureFailed("Could not create an image encoder.")
@@ -129,4 +131,3 @@ enum ImageCodec {
         return properties
     }
 }
-

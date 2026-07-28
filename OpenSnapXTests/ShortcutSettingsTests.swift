@@ -57,6 +57,52 @@ final class ShortcutSettingsTests: XCTestCase {
         XCTAssertFalse(SettingsStore(defaults: defaults).captureSoundEnabled)
     }
 
+    func testExportPreferencesDefaultPersistAndClampJPEGQuality() {
+        let suiteName = "OpenSnapXTests.exportPreferences.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        XCTAssertEqual(settings.exportOptions, ExportOptions(format: .png, jpegQuality: 0.9))
+
+        settings.exportFormat = .jpeg
+        settings.jpegQuality = 0.72
+
+        let reloaded = SettingsStore(defaults: defaults)
+        XCTAssertEqual(reloaded.exportOptions, ExportOptions(format: .jpeg, jpegQuality: 0.72))
+        reloaded.jpegQuality = 2
+        XCTAssertEqual(reloaded.jpegQuality, 1)
+        reloaded.jpegQuality = 0
+        XCTAssertEqual(reloaded.jpegQuality, 0.1)
+    }
+
+    func testHistoryCanBeDisabledWithoutTreatingItAsForever() {
+        let suiteName = "OpenSnapXTests.historyDisabled.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        XCTAssertTrue(settings.isHistoryEnabled)
+
+        settings.historyRetentionDays = SettingsStore.disabledHistoryRetentionDays
+
+        let reloaded = SettingsStore(defaults: defaults)
+        XCTAssertFalse(reloaded.isHistoryEnabled)
+        XCTAssertEqual(reloaded.historyRetentionDays, -1)
+        XCTAssertEqual(
+            PostCaptureAction.keepInHistoryOnly.resolvedForHistory(isEnabled: false),
+            .openEditor
+        )
+        XCTAssertEqual(
+            PostCaptureAction.keepInHistoryOnly.resolvedForHistory(isEnabled: true),
+            .keepInHistoryOnly
+        )
+    }
+
     func testPostCaptureActionsPreserveExistingDefaults() {
         let suiteName = "OpenSnapXTests.postCaptureDefaults.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
@@ -157,7 +203,7 @@ final class ShortcutSettingsTests: XCTestCase {
         let contentView = try XCTUnwrap(controller.window?.contentView)
         let retention = try XCTUnwrap(findView(in: contentView) { view in
             guard let popUp = view as? NSPopUpButton else { return false }
-            return popUp.itemTitles == ["1 day", "7 days", "30 days", "Forever"]
+            return popUp.itemTitles == ["Off — Keep Existing", "1 day", "7 days", "30 days", "Forever"]
         } as? NSPopUpButton)
 
         retention.selectItem(withTitle: "1 day")
@@ -165,6 +211,71 @@ final class ShortcutSettingsTests: XCTestCase {
 
         XCTAssertEqual(settings.historyRetentionDays, 1)
         XCTAssertEqual(requestedRetentionDays, [1])
+    }
+
+    func testExportControlsUpdateDefaultFormatAndJPEGQuality() throws {
+        let suiteName = "OpenSnapXTests.exportControls.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        let controller = SettingsWindowController(
+            settings: settings,
+            registerShortcuts: { [] },
+            showOnboarding: {},
+            setMCPEnabled: { _ in },
+            installAgentSkill: {},
+            copyMCPConfiguration: {}
+        )
+        let contentView = try XCTUnwrap(controller.window?.contentView)
+        let format = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSPopUpButton)?.itemTitles == ["PNG", "JPEG"]
+        } as? NSPopUpButton)
+        let quality = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSSlider)?.accessibilityLabel() == "JPEG quality"
+        } as? NSSlider)
+
+        XCTAssertFalse(quality.isEnabled)
+        format.selectItem(withTitle: "JPEG")
+        XCTAssertTrue(format.sendAction(format.action, to: format.target))
+        quality.doubleValue = 64
+        XCTAssertTrue(quality.sendAction(quality.action, to: quality.target))
+
+        XCTAssertTrue(quality.isEnabled)
+        XCTAssertEqual(settings.exportFormat, .jpeg)
+        XCTAssertEqual(settings.jpegQuality, 0.64)
+    }
+
+    func testDisablingHistoryReplacesHistoryOnlyActions() throws {
+        let suiteName = "OpenSnapXTests.historyActionDisabled.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        settings.setPostCaptureAction(.keepInHistoryOnly, for: .region)
+        let controller = SettingsWindowController(
+            settings: settings,
+            registerShortcuts: { [] },
+            showOnboarding: {},
+            setMCPEnabled: { _ in },
+            installAgentSkill: {},
+            copyMCPConfiguration: {}
+        )
+        let contentView = try XCTUnwrap(controller.window?.contentView)
+        let retention = try XCTUnwrap(findView(in: contentView) { view in
+            guard let popUp = view as? NSPopUpButton else { return false }
+            return popUp.itemTitles.first == "Off — Keep Existing"
+        } as? NSPopUpButton)
+
+        retention.selectItem(withTitle: "Off — Keep Existing")
+        XCTAssertTrue(retention.sendAction(retention.action, to: retention.target))
+
+        XCTAssertFalse(settings.isHistoryEnabled)
+        XCTAssertEqual(settings.postCaptureAction(for: .region), .openEditor)
     }
 
     func testMCPDefaultsToDisabledAndPersistsExplicitOptIn() {
@@ -256,6 +367,7 @@ final class ShortcutSettingsTests: XCTestCase {
     }
 }
 
+@MainActor
 private func findView(in root: NSView, matching predicate: (NSView) -> Bool) -> NSView? {
     if predicate(root) { return root }
     for subview in root.subviews {

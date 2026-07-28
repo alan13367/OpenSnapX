@@ -15,8 +15,8 @@ OpenSnapX is a native, local-first screenshot and annotation utility for macOS. 
 - ScreenCaptureKit still capture with on-device Vision OCR
 - Configurable post-capture actions for opening the editor, copying immediately, or keeping image captures in History
 - Editable OCR review before copying text, with Capture Text images processed in memory and never retained
-- Clipboard, PNG/JPEG save, and the macOS Share sheet
-- Seven-day local editable image history with automatic cleanup
+- Clipboard, PNG/JPEG Save and Share with default format/quality settings plus per-save format overrides
+- Seven-day local editable image history with automatic cleanup, storage visibility, explicit clearing, and an off mode for new captures
 - Non-destructive arrows, lines, shapes, text, pen, highlight, counters, blur, pixelate, solid redaction, and crop
 - Undo/redo, zoom, non-destructive image resizing, annotation movement/duplication, pinned images, and focused backdrop styling
 - User-guided scrolling capture with local overlap validation and stitching
@@ -115,7 +115,7 @@ The Xcode project is generated from `project.yml`. Edit that source file and run
 
 ## Privacy and security
 
-OpenSnapX makes no network requests. Captures and OCR remain on the Mac. Editable source images created by normal image-capture workflows are retained for seven days by default—even after an exported image has been redacted—unless the history entry is deleted sooner. Capture Text and MCP images are processed in memory and are not retained by OpenSnapX. See [PRIVACY.md](PRIVACY.md).
+OpenSnapX makes no network requests. Captures and OCR remain on the Mac. Editable source images created by normal image-capture workflows are retained for seven days by default—even after an exported image has been redacted—unless the history entry is deleted sooner. History can be turned off for new captures; existing entries remain until explicitly cleared. Capture Text, MCP images, and editor sessions created while History is off are processed in memory and are not retained by OpenSnapX. Share-sheet exports use a sandboxed temporary file that is deleted after ten minutes. See [PRIVACY.md](PRIVACY.md).
 
 ## Contributing
 

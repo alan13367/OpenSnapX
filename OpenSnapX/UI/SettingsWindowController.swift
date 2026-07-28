@@ -7,6 +7,8 @@ final class SettingsWindowController: NSWindowController {
     private let registerShortcuts: () -> [ShortcutRegistrationResult]
     private let showOnboarding: () -> Void
     private let historyRetentionChanged: (Int) -> Void
+    private let historyStatistics: () async -> HistoryStatistics
+    private let clearHistory: () async throws -> Void
     private let setMCPEnabled: (Bool) -> Void
     private let installAgentSkill: () -> Void
     private let copyMCPConfiguration: () -> Void
@@ -16,18 +18,34 @@ final class SettingsWindowController: NSWindowController {
     private let cursor = NSButton(checkboxWithTitle: "Include the pointer in captures", target: nil, action: nil)
     private let captureSound = NSButton(checkboxWithTitle: "Play a sound after capture", target: nil, action: nil)
     private let launch = NSButton(checkboxWithTitle: "Launch OpenSnapX at login", target: nil, action: nil)
+    private let historyStorageLabel = NSTextField(labelWithString: "Calculating…")
+    private let clearHistoryButton = NSButton(title: "Clear History…", target: nil, action: nil)
+    private let exportFormat = NSPopUpButton()
+    private let jpegQuality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
+    private let jpegQualityLabel = NSTextField(labelWithString: "90%")
     private let mcpEnabled = NSButton(checkboxWithTitle: "Enable local MCP for AI agents", target: nil, action: nil)
     private let mcpStatus = NSTextField(labelWithString: "Off")
     private var shortcutRecorders: [ShortcutAction: ShortcutRecorderControl] = [:]
     private var shortcutStatusLabels: [ShortcutAction: NSTextField] = [:]
     private var postCaptureActionPopUps: [CaptureMode: NSPopUpButton] = [:]
     private var settingsPanes: [NSToolbarItem.Identifier: NSView] = [:]
+    private var historyStatisticsTask: Task<Void, Never>?
+
+    private static let historyRetentionOptions: [(title: String, days: Int)] = [
+        ("Off — Keep Existing", SettingsStore.disabledHistoryRetentionDays),
+        ("1 day", 1),
+        ("7 days", 7),
+        ("30 days", 30),
+        ("Forever", 0)
+    ]
 
     init(
         settings: SettingsStore,
         registerShortcuts: @escaping () -> [ShortcutRegistrationResult],
         showOnboarding: @escaping () -> Void,
         historyRetentionChanged: @escaping (Int) -> Void = { _ in },
+        historyStatistics: @escaping () async -> HistoryStatistics = { .empty },
+        clearHistory: @escaping () async throws -> Void = {},
         setMCPEnabled: @escaping (Bool) -> Void,
         installAgentSkill: @escaping () -> Void,
         copyMCPConfiguration: @escaping () -> Void
@@ -36,6 +54,8 @@ final class SettingsWindowController: NSWindowController {
         self.registerShortcuts = registerShortcuts
         self.showOnboarding = showOnboarding
         self.historyRetentionChanged = historyRetentionChanged
+        self.historyStatistics = historyStatistics
+        self.clearHistory = clearHistory
         self.setMCPEnabled = setMCPEnabled
         self.installAgentSkill = installAgentSkill
         self.copyMCPConfiguration = copyMCPConfiguration
@@ -63,6 +83,7 @@ final class SettingsWindowController: NSWindowController {
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         refreshShortcutStatuses(registerShortcuts())
+        refreshHistoryStatistics()
     }
 
     private func configure() {
@@ -76,6 +97,7 @@ final class SettingsWindowController: NSWindowController {
             .generalSettings: generalPane,
             .captureActions: actionsPane
         ]
+        refreshHistoryDependentActions()
         for pane in settingsPanes.values {
             pane.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(pane)
@@ -104,11 +126,12 @@ final class SettingsWindowController: NSWindowController {
             subtitle: "Make OpenSnapX fit the way you capture."
         )
         let captureSection = makeCaptureSection()
+        let exportSection = makeExportSection()
         let mcpSection = makeMCPSection()
         let shortcutSection = makeShortcutSection()
         let footer = makeFooter()
 
-        let views = [header, captureSection, mcpSection, shortcutSection, footer]
+        let views = [header, captureSection, exportSection, mcpSection, shortcutSection, footer]
         for view in views {
             view.setContentHuggingPriority(.required, for: .vertical)
             view.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -117,6 +140,8 @@ final class SettingsWindowController: NSWindowController {
             header,
             separator(),
             captureSection,
+            separator(),
+            exportSection,
             separator(),
             mcpSection,
             separator(),
@@ -193,24 +218,57 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func configureControls() {
-        retention.addItems(withTitles: ["1 day", "7 days", "30 days", "Forever"])
-        retention.selectItem(at: [1, 7, 30, 0].firstIndex(of: settings.historyRetentionDays) ?? 1)
+        retention.addItems(withTitles: Self.historyRetentionOptions.map(\.title))
+        retention.selectItem(
+            at: Self.historyRetentionOptions.firstIndex {
+                $0.days == settings.historyRetentionDays
+            } ?? 2
+        )
         cursor.state = settings.includeCursor ? .on : .off
         captureSound.state = settings.captureSoundEnabled ? .on : .off
         launch.state = settings.launchAtLogin ? .on : .off
         mcpEnabled.state = settings.mcpEnabled ? .on : .off
+        exportFormat.addItems(withTitles: ExportFormat.allCases.map(\.displayName))
+        exportFormat.selectItem(at: ExportFormat.allCases.firstIndex(of: settings.exportFormat) ?? 0)
+        jpegQuality.doubleValue = settings.jpegQuality * 100
 
-        for control in [retention, cursor, captureSound] {
+        retention.target = self
+        retention.action = #selector(historyRetentionSelectionChanged)
+        for control in [cursor, captureSound] {
             control.target = self
             control.action = #selector(preferencesChanged)
         }
         launch.target = self
         launch.action = #selector(launchAtLoginChanged)
+        clearHistoryButton.target = self
+        clearHistoryButton.action = #selector(clearHistoryRequested)
+        exportFormat.target = self
+        exportFormat.action = #selector(exportPreferencesChanged)
+        jpegQuality.target = self
+        jpegQuality.action = #selector(exportPreferencesChanged)
+        jpegQuality.isContinuous = true
         mcpEnabled.target = self
         mcpEnabled.action = #selector(mcpEnabledChanged)
 
         retention.controlSize = .regular
         retention.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        historyStorageLabel.font = .systemFont(ofSize: 11)
+        historyStorageLabel.textColor = .secondaryLabelColor
+        historyStorageLabel.alignment = .right
+        historyStorageLabel.lineBreakMode = .byTruncatingMiddle
+        historyStorageLabel.setAccessibilityLabel("History storage usage")
+        clearHistoryButton.bezelStyle = .rounded
+        clearHistoryButton.isEnabled = false
+        clearHistoryButton.toolTip = "Permanently delete all captures from History"
+        clearHistoryButton.setAccessibilityHelp(clearHistoryButton.toolTip)
+        exportFormat.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        exportFormat.setAccessibilityLabel("Default save format")
+        jpegQuality.widthAnchor.constraint(equalToConstant: 168).isActive = true
+        jpegQuality.setAccessibilityLabel("JPEG quality")
+        jpegQualityLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        jpegQualityLabel.alignment = .right
+        jpegQualityLabel.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        updateExportControls()
     }
 
     private func makeCaptureSection() -> NSView {
@@ -221,8 +279,20 @@ final class SettingsWindowController: NSWindowController {
             color: .systemBlue
         )
 
+        let storageControls = horizontalStack([historyStorageLabel, clearHistoryButton], spacing: 10)
+        storageControls.widthAnchor.constraint(equalToConstant: 300).isActive = true
         let options = verticalStack([
-            preferenceRow("History retention", detail: "How long editable image captures are kept", control: retention)
+            preferenceRow(
+                "History retention",
+                detail: "Off stops saving new captures but keeps existing History",
+                control: retention
+            ),
+            insetSeparator(),
+            preferenceRow(
+                "History storage",
+                detail: "Captures stay in the app container until cleared or expired",
+                control: storageControls
+            )
         ], spacing: 0)
 
         cursor.font = .systemFont(ofSize: 13)
@@ -243,10 +313,35 @@ final class SettingsWindowController: NSWindowController {
         return verticalStack([heading, options, checks], spacing: 10)
     }
 
+    private func makeExportSection() -> NSView {
+        let heading = sectionHeading(
+            "Export",
+            detail: "Save can override these defaults per export. Share uses a sandboxed temporary export deleted after ten minutes.",
+            symbol: "square.and.arrow.up",
+            color: .systemTeal
+        )
+        let qualityControls = horizontalStack([jpegQuality, jpegQualityLabel], spacing: 8)
+        qualityControls.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        let options = verticalStack([
+            preferenceRow(
+                "Default format",
+                detail: "PNG is lossless; JPEG produces smaller files",
+                control: exportFormat
+            ),
+            insetSeparator(),
+            preferenceRow(
+                "JPEG quality",
+                detail: "Used when saving or sharing JPEG files",
+                control: qualityControls
+            )
+        ], spacing: 0)
+        return verticalStack([heading, options], spacing: 10)
+    }
+
     private func makePostCaptureActionSection() -> NSView {
         let heading = sectionHeading(
             "After Capture",
-            detail: "Image captures always remain available in History. Capture Text processes its image in memory and never saves it.",
+            detail: "When History is on, image captures remain editable until they expire. When it is off, copied images and editor sessions are not retained. Capture Text is never saved.",
             symbol: "bolt.fill",
             color: .systemOrange
         )
@@ -270,6 +365,9 @@ final class SettingsWindowController: NSWindowController {
         for action in PostCaptureAction.availableActions(for: mode) {
             let item = NSMenuItem(title: action.title, action: nil, keyEquivalent: "")
             item.representedObject = action.rawValue
+            if action == .keepInHistoryOnly {
+                item.isEnabled = settings.isHistoryEnabled
+            }
             popUp.menu?.addItem(item)
         }
         let selectedAction = settings.postCaptureAction(for: mode)
@@ -491,13 +589,96 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func preferencesChanged() {
-        let retentionDays = [1, 7, 30, 0][retention.indexOfSelectedItem]
-        if settings.historyRetentionDays != retentionDays {
-            settings.historyRetentionDays = retentionDays
-            historyRetentionChanged(retentionDays)
-        }
         settings.includeCursor = cursor.state == .on
         settings.captureSoundEnabled = captureSound.state == .on
+    }
+
+    @objc private func exportPreferencesChanged() {
+        guard ExportFormat.allCases.indices.contains(exportFormat.indexOfSelectedItem) else { return }
+        settings.exportFormat = ExportFormat.allCases[exportFormat.indexOfSelectedItem]
+        settings.jpegQuality = jpegQuality.doubleValue / 100
+        updateExportControls()
+    }
+
+    private func updateExportControls() {
+        jpegQuality.doubleValue = settings.jpegQuality * 100
+        jpegQualityLabel.stringValue = "\(Int((settings.jpegQuality * 100).rounded()))%"
+        jpegQuality.isEnabled = settings.exportFormat == .jpeg
+        jpegQualityLabel.textColor = jpegQuality.isEnabled ? .labelColor : .disabledControlTextColor
+    }
+
+    @objc private func historyRetentionSelectionChanged() {
+        guard Self.historyRetentionOptions.indices.contains(retention.indexOfSelectedItem) else { return }
+        let retentionDays = Self.historyRetentionOptions[retention.indexOfSelectedItem].days
+        guard settings.historyRetentionDays != retentionDays else { return }
+        settings.historyRetentionDays = retentionDays
+        refreshHistoryDependentActions()
+        historyRetentionChanged(retentionDays)
+        refreshHistoryStatistics()
+    }
+
+    @objc private func clearHistoryRequested() {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Clear All History?"
+        alert.informativeText = "This permanently deletes every saved capture. Any capture currently open in an editor will also close."
+        alert.addButton(withTitle: "Clear History").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.performClearHistory()
+        }
+    }
+
+    private func performClearHistory() {
+        historyStatisticsTask?.cancel()
+        clearHistoryButton.isEnabled = false
+        historyStorageLabel.stringValue = "Clearing…"
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await clearHistory()
+                refreshHistoryStatistics()
+            } catch {
+                clearHistoryButton.isEnabled = true
+                if let window {
+                    _ = await NSAlert(error: error).beginSheetModal(for: window)
+                }
+                refreshHistoryStatistics()
+            }
+        }
+    }
+
+    func refreshHistoryStatistics() {
+        historyStatisticsTask?.cancel()
+        historyStatisticsTask = Task { [weak self] in
+            guard let self else { return }
+            let statistics = await historyStatistics()
+            guard !Task.isCancelled else { return }
+            let captureLabel = statistics.captureCount == 1
+                ? "1 capture"
+                : "\(statistics.captureCount) captures"
+            let storageLabel = ByteCountFormatter.string(
+                fromByteCount: statistics.totalBytes,
+                countStyle: .file
+            )
+            historyStorageLabel.stringValue = "\(captureLabel) • \(storageLabel)"
+            clearHistoryButton.isEnabled = statistics.totalBytes > 0
+        }
+    }
+
+    private func refreshHistoryDependentActions() {
+        for (mode, popUp) in postCaptureActionPopUps where mode != .text {
+            popUp.itemArray.first {
+                ($0.representedObject as? String) == PostCaptureAction.keepInHistoryOnly.rawValue
+            }?.isEnabled = settings.isHistoryEnabled
+            if !settings.isHistoryEnabled,
+               settings.postCaptureAction(for: mode) == .keepInHistoryOnly {
+                settings.setPostCaptureAction(.openEditor, for: mode)
+                popUp.selectItem(withTitle: PostCaptureAction.openEditor.title)
+            }
+        }
     }
 
     @objc private func postCaptureActionChanged(_ sender: NSPopUpButton) {

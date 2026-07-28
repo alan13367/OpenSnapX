@@ -71,16 +71,21 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(thumbnail.height, 320)
     }
 
-    func testCleanupExpiresOldSessionsAndIgnoresCorruptEntries() async throws {
+    func testCleanupExpiresOldSessionsAndExpiredCorruptEntries() async throws {
         let store = LocalHistoryStore(rootURL: root)
         let old = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .display, createdAt: Date(timeIntervalSinceNow: -10 * 86_400))
         _ = try await store.create(from: old)
         let corrupt = root.appendingPathComponent("corrupt.opensnapx", isDirectory: true)
         try FileManager.default.createDirectory(at: corrupt, withIntermediateDirectories: true)
         try Data("not json".utf8).write(to: corrupt.appendingPathComponent("manifest.json"))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -10 * 86_400)],
+            ofItemAtPath: corrupt.path
+        )
         await store.cleanup(retentionDays: 7)
         let remaining = await store.list()
         XCTAssertTrue(remaining.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corrupt.path))
     }
 
     func testForeverRetentionStillRemovesAbandonedTemporaryPackages() async throws {
@@ -91,6 +96,48 @@ final class HistoryStoreTests: XCTestCase {
         await store.cleanup(retentionDays: 0)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+    }
+
+    func testDisabledRetentionPreservesExistingHistoryUntilExplicitlyCleared() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let result = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .display)
+        _ = try await store.create(from: result)
+
+        await store.cleanup(retentionDays: SettingsStore.disabledHistoryRetentionDays)
+
+        let remainingIDs = await store.list().map(\.id)
+        XCTAssertEqual(remainingIDs, [result.id])
+    }
+
+    func testStatisticsAndDeleteAllIncludeSavedHistory() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        _ = try await store.create(from: CaptureResult(
+            image: try solidImage(width: 32, height: 24),
+            mode: .region
+        ))
+        _ = try await store.create(from: CaptureResult(
+            image: try solidImage(width: 16, height: 12),
+            mode: .window
+        ))
+        let corrupt = root.appendingPathComponent("corrupt.opensnapx", isDirectory: true)
+        try FileManager.default.createDirectory(at: corrupt, withIntermediateDirectories: true)
+        try Data("unreadable".utf8).write(to: corrupt.appendingPathComponent("manifest.json"))
+
+        let statistics = await store.statistics()
+        XCTAssertEqual(statistics.captureCount, 2)
+        XCTAssertGreaterThan(statistics.totalBytes, 0)
+
+        try await store.deleteAll()
+
+        let emptyStatistics = await store.statistics()
+        let remaining = await store.list()
+        let rootContents = try FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(emptyStatistics, .empty)
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertTrue(rootContents.isEmpty)
     }
 }
 

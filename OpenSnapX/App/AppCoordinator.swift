@@ -4,6 +4,25 @@ import CoreGraphics
 import OSLog
 
 @MainActor
+final class HistoryPersistenceTracker {
+    private var tasks: [UUID: Task<Void, Error>] = [:]
+
+    func track(_ task: Task<Void, Error>, id: UUID) {
+        tasks[id] = task
+    }
+
+    func finish(id: UUID) {
+        tasks.removeValue(forKey: id)
+    }
+
+    func waitForAll() async {
+        for task in Array(tasks.values) {
+            _ = try? await task.value
+        }
+    }
+}
+
+@MainActor
 final class AppCoordinator: NSObject {
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenSnapX", category: "App")
     private let settings = SettingsStore.shared
@@ -35,6 +54,8 @@ final class AppCoordinator: NSObject {
     private var colorNoticePanel: NSPanel?
     private var colorNoticeTask: Task<Void, Never>?
     private var historyCleanupTask: Task<Void, Never>?
+    private var historyClearTask: Task<Void, Error>?
+    private let historyPersistenceTracker = HistoryPersistenceTracker()
 
     private static let historyCleanupInterval: Duration = .seconds(15 * 60)
 
@@ -279,19 +300,34 @@ final class AppCoordinator: NSObject {
             return
         }
 
-        let action = settings.postCaptureAction(for: result.mode)
-        let initialPersistence = Task(priority: .utility) {
-            _ = try await historyStore.create(from: result)
+        if let historyClearTask {
+            _ = try? await historyClearTask.value
         }
-        observeHistoryPersistence(initialPersistence)
+        let configuredAction = settings.postCaptureAction(for: result.mode)
+        let action = configuredAction.resolvedForHistory(isEnabled: settings.isHistoryEnabled)
+        let initialPersistence: Task<Void, Error>? = if settings.isHistoryEnabled {
+            Task(priority: .utility) {
+                _ = try await historyStore.create(from: result)
+            }
+        } else {
+            nil
+        }
+        if let initialPersistence {
+            historyPersistenceTracker.track(initialPersistence, id: result.id)
+            observeHistoryPersistence(initialPersistence, id: result.id)
+        }
 
         switch action {
         case .openEditor:
             openEditor(
                 session: CaptureSession(captureResult: result),
                 image: result.image,
-                initialPersistence: initialPersistence
+                initialPersistence: initialPersistence,
+                retainsCaptureInHistory: settings.isHistoryEnabled
             )
+            if configuredAction == .keepInHistoryOnly, !settings.isHistoryEnabled {
+                showNotice("History is off — opened editor instead")
+            }
         case .copyToClipboard:
             await exportService.copy(result.image, displayScale: result.displayScale)
             showNotice("Image copied")
@@ -321,10 +357,12 @@ final class AppCoordinator: NSObject {
         }
     }
 
-    private func observeHistoryPersistence(_ persistence: Task<Void, Error>) {
+    private func observeHistoryPersistence(_ persistence: Task<Void, Error>, id: UUID) {
         Task {
+            defer { historyPersistenceTracker.finish(id: id) }
             do {
                 try await persistence.value
+                refreshHistoryStatisticsIfVisible()
                 await rebuildMenu()
             } catch {
                 present(error)
@@ -365,7 +403,8 @@ final class AppCoordinator: NSObject {
     private func openEditor(
         session: CaptureSession,
         image: CGImage,
-        initialPersistence: Task<Void, Error>? = nil
+        initialPersistence: Task<Void, Error>? = nil,
+        retainsCaptureInHistory: Bool = true
     ) {
         let id = session.id
         latestEditorID = id
@@ -380,7 +419,9 @@ final class AppCoordinator: NSObject {
             renderer: renderer,
             ocrService: ocrService,
             exportService: exportService,
+            exportOptionsProvider: { [settings] in settings.exportOptions },
             initialPersistence: initialPersistence,
+            retainsCaptureInHistory: retainsCaptureInHistory,
             onSessionSaved: { [weak self] id in
                 self?.historySessionDidChange(id: id)
             },
@@ -420,6 +461,14 @@ final class AppCoordinator: NSObject {
             registerShortcuts: { [weak self] in self?.registerConfiguredShortcuts() ?? [] },
             showOnboarding: { [weak self] in self?.showOnboarding() },
             historyRetentionChanged: { [weak self] _ in self?.startHistoryCleanupSchedule() },
+            historyStatistics: { [weak self] in
+                guard let self else { return .empty }
+                return await self.historyStore.statistics()
+            },
+            clearHistory: { [weak self] in
+                guard let self else { return }
+                try await self.clearHistory()
+            },
             setMCPEnabled: { [weak self] enabled in self?.setMCPEnabled(enabled) },
             installAgentSkill: { [weak self] in self?.installAgentSkill() },
             copyMCPConfiguration: { [weak self] in self?.copyMCPConfiguration() }
@@ -450,6 +499,41 @@ final class AppCoordinator: NSObject {
         if let historyController, historyController.window?.isVisible == true {
             await refreshHistoryWindow(historyController)
         }
+        settingsController?.refreshHistoryStatistics()
+        await rebuildMenu()
+    }
+
+    private func clearHistory() async throws {
+        if let historyClearTask {
+            try await historyClearTask.value
+            return
+        }
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            try await self.performClearHistory()
+        }
+        historyClearTask = task
+        do {
+            try await task.value
+            historyClearTask = nil
+        } catch {
+            historyClearTask = nil
+            throw error
+        }
+    }
+
+    private func performClearHistory() async throws {
+        for editor in Array(editorControllers.values) {
+            editor.closeWithoutPersisting()
+        }
+        editorControllers.removeAll()
+        latestEditorID = nil
+        await historyPersistenceTracker.waitForAll()
+        try await historyStore.deleteAll()
+        if let historyController {
+            await refreshHistoryWindow(historyController)
+        }
+        refreshHistoryStatisticsIfVisible()
         await rebuildMenu()
     }
 
@@ -568,6 +652,7 @@ final class AppCoordinator: NSObject {
                 try? await historyStore.delete(id: id)
             }
             if let historyController { await refreshHistoryWindow(historyController) }
+            refreshHistoryStatisticsIfVisible()
             await rebuildMenu()
         }
     }
@@ -577,6 +662,7 @@ final class AppCoordinator: NSObject {
         editorControllers.removeValue(forKey: id)
         if latestEditorID == id { latestEditorID = nil }
         if let historyController { await refreshHistoryWindow(historyController) }
+        refreshHistoryStatisticsIfVisible()
         await rebuildMenu()
     }
 
@@ -592,12 +678,18 @@ final class AppCoordinator: NSObject {
     }
 
     private func historySessionDidChange(id: UUID) {
+        refreshHistoryStatisticsIfVisible()
         guard let controller = historyController, controller.window?.isVisible == true else { return }
         Task {
             guard let session = await historyStore.list().first(where: { $0.id == id }),
                   let thumbnail = try? await historyStore.thumbnail(id: id) else { return }
             controller.update(session: session, thumbnail: thumbnail.image)
         }
+    }
+
+    private func refreshHistoryStatisticsIfVisible() {
+        guard settingsController?.window?.isVisible == true else { return }
+        settingsController?.refreshHistoryStatistics()
     }
 
     private func showColorNotice(color: NSColor, hex: String) {
@@ -733,8 +825,12 @@ final class AppCoordinator: NSObject {
 
     @objc private func windowClosed(_ notification: Notification) {
         if let closedWindow = notification.object as? NSWindow,
-           let closedEditorID = editorControllers.first(where: { $0.value.window === closedWindow })?.key {
+           let closedEditor = editorControllers.first(where: { $0.value.window === closedWindow }) {
+            let closedEditorID = closedEditor.key
             editorControllers.removeValue(forKey: closedEditorID)
+            if latestEditorID == closedEditorID, !closedEditor.value.isRetainedInHistory {
+                latestEditorID = nil
+            }
         }
         Task {
             try? await Task.sleep(for: .milliseconds(100))

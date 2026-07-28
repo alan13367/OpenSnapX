@@ -32,7 +32,9 @@ struct CoreGraphicsImageRenderer: ImageRenderer {
             cropped = result
         }
 
-        let visibleAnnotations = session.annotations.filter { $0.kind != .crop }
+        let visibleAnnotations = options.flattenAnnotations
+            ? session.annotations.filter { $0.kind != .crop }
+            : []
         let annotated = visibleAnnotations.isEmpty
             ? cropped
             : try drawAnnotations(

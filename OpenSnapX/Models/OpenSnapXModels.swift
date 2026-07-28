@@ -253,14 +253,32 @@ struct CaptureSession: Codable, Identifiable, Sendable {
 enum ExportFormat: String, Codable, CaseIterable, Sendable {
     case png
     case jpeg
+
+    var displayName: String {
+        switch self {
+        case .png: "PNG"
+        case .jpeg: "JPEG"
+        }
+    }
+
+    var filenameExtension: String {
+        switch self {
+        case .png: "png"
+        case .jpeg: "jpg"
+        }
+    }
 }
 
-struct ExportOptions: Codable, Sendable {
+struct ExportOptions: Codable, Equatable, Sendable {
     var format: ExportFormat = .png
     var jpegQuality: Double = 0.9
     var flattenAnnotations = true
-    var stripMetadata = true
-    var colorSpaceName = "sRGB"
+
+    var normalized: ExportOptions {
+        var result = self
+        result.jpegQuality = min(max(jpegQuality, 0.1), 1)
+        return result
+    }
 }
 
 struct ShortcutDefinition: Codable, Hashable, Sendable {

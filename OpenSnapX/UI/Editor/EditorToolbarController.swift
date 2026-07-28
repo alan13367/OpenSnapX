@@ -31,6 +31,7 @@ final class EditorToolbarController: NSViewController {
     private weak var styleMetricGroup: NSView?
     private var hasOCRResults = false
     private var isOCRSelectionActive = false
+    private weak var shareButton: EditorChromeButton?
 
     init(
         originalPixelSize: CGSize,
@@ -140,7 +141,17 @@ final class EditorToolbarController: NSViewController {
         stack.addArrangedSubview(chromeButton(symbol: "square.and.arrow.down", label: "Save", hint: "Save image") { [weak self] in
             self?.emit(.saveRendered)
         })
+        let share = chromeButton(symbol: "square.and.arrow.up", label: "Share", hint: "Share image") { [weak self] in
+            self?.emit(.shareRendered)
+        }
+        shareButton = share
+        stack.addArrangedSubview(share)
         return stack
+    }
+
+    var sharingAnchor: (rect: NSRect, view: NSView) {
+        guard let shareButton else { return (view.bounds, view) }
+        return (shareButton.bounds, shareButton)
     }
 
     private func makeHistoryStrip() -> NSView {

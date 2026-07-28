@@ -4,6 +4,16 @@ import UniformTypeIdentifiers
 @MainActor
 final class ExportService {
     private var copyRequestID = 0
+    private let fileManager: FileManager
+    private let sharingDirectory: URL
+
+    init(fileManager: FileManager = .default) {
+        self.fileManager = fileManager
+        sharingDirectory = fileManager.temporaryDirectory
+            .appendingPathComponent("OpenSnapX", isDirectory: true)
+            .appendingPathComponent("Share", isDirectory: true)
+        try? fileManager.removeItem(at: sharingDirectory)
+    }
 
     func copy(_ image: CGImage, displayScale: Double = 1) async {
         copyRequestID &+= 1
@@ -36,20 +46,38 @@ final class ExportService {
     func save(
         _ image: CGImage,
         suggestedName: String? = nil,
-        format: ExportFormat = .png,
+        options: ExportOptions = ExportOptions(),
         displayScale: Double = 1
     ) async throws -> URL? {
+        let options = options.normalized
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = suggestedName ?? defaultFilename(format: format)
-        panel.allowedContentTypes = [format == .png ? .png : .jpeg]
+        panel.isExtensionHidden = false
+        panel.canSelectHiddenExtension = true
+        panel.allowsOtherFileTypes = false
+        panel.nameFieldStringValue = filename(
+            suggestedName ?? defaultFilename(format: options.format),
+            for: options.format
+        )
+        configure(panel, for: options.format)
+
+        let accessory = ExportAccessoryViewController(options: options) { [weak self, weak panel] options in
+            guard let self, let panel else { return }
+            self.configure(panel, for: options.format)
+            panel.nameFieldStringValue = self.filename(panel.nameFieldStringValue, for: options.format)
+        }
+        accessory.loadViewIfNeeded()
+        panel.accessoryView = accessory.view
+
         guard await panel.begin() == .OK, let url = panel.url else { return nil }
+        let selectedOptions = accessory.options.normalized
         let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
         let payload = ImagePayload(image: image)
         try await Task.detached(priority: .userInitiated) {
             let data = try ImageCodec.data(
                 from: payload.image,
-                format: format,
+                format: selectedOptions.format,
+                quality: selectedOptions.jpegQuality,
                 dpi: dpi
             )
             try data.write(to: url, options: .atomic)
@@ -57,18 +85,56 @@ final class ExportService {
         return url
     }
 
-    func share(_ image: CGImage, displayScale: Double = 1, relativeTo rect: NSRect, of view: NSView) {
-        let nsImage = NSImage(
-            cgImage: image,
-            size: logicalSize(of: image, displayScale: displayScale)
-        )
-        NSSharingServicePicker(items: [nsImage]).show(relativeTo: rect, of: view, preferredEdge: .minY)
+    func share(
+        _ image: CGImage,
+        suggestedName: String? = nil,
+        options: ExportOptions = ExportOptions(),
+        displayScale: Double = 1,
+        relativeTo rect: NSRect,
+        of view: NSView
+    ) async throws {
+        let options = options.normalized
+        let directory = sharingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(filename(
+            suggestedName ?? defaultFilename(format: options.format),
+            for: options.format
+        ))
+        let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
+        let payload = ImagePayload(image: image)
+        try await Task.detached(priority: .userInitiated) {
+            let data = try ImageCodec.data(
+                from: payload.image,
+                format: options.format,
+                quality: options.jpegQuality,
+                dpi: dpi
+            )
+            try data.write(to: url, options: .atomic)
+        }.value
+        NSSharingServicePicker(items: [url]).show(relativeTo: rect, of: view, preferredEdge: .minY)
+
+        Task {
+            try? await Task.sleep(for: .seconds(10 * 60))
+            try? fileManager.removeItem(at: directory)
+        }
     }
 
     func defaultFilename(format: ExportFormat = .png, date: Date = Date()) -> String {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        return "OpenSnapX \(formatter.string(from: date)).\(format == .png ? "png" : "jpg")"
+        return "OpenSnapX \(formatter.string(from: date)).\(format.filenameExtension)"
+    }
+
+    func filename(_ suggestedName: String, for format: ExportFormat) -> String {
+        let name = suggestedName.isEmpty ? "OpenSnapX" : suggestedName
+        return (name as NSString)
+            .deletingPathExtension
+            .appending(".\(format.filenameExtension)")
+    }
+
+    private func configure(_ panel: NSSavePanel, for format: ExportFormat) {
+        panel.allowedContentTypes = [format == .png ? .png : .jpeg]
     }
 
     private func logicalSize(of image: CGImage, displayScale: Double) -> NSSize {
@@ -77,5 +143,95 @@ final class ExportService {
             width: Double(image.width) / scale,
             height: Double(image.height) / scale
         )
+    }
+}
+
+@MainActor
+private final class ExportAccessoryViewController: NSViewController {
+    private let format = NSPopUpButton()
+    private let quality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
+    private let qualityLabel = NSTextField(labelWithString: "90%")
+    private let onChange: (ExportOptions) -> Void
+
+    private(set) var options: ExportOptions {
+        didSet { updateControls() }
+    }
+
+    init(options: ExportOptions, onChange: @escaping (ExportOptions) -> Void) {
+        self.options = options.normalized
+        self.onChange = onChange
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        format.addItems(withTitles: ExportFormat.allCases.map(\.displayName))
+        format.target = self
+        format.action = #selector(formatChanged)
+        format.setAccessibilityLabel("Save format")
+
+        quality.target = self
+        quality.action = #selector(qualityChanged)
+        quality.isContinuous = true
+        quality.setAccessibilityLabel("JPEG quality")
+        qualityLabel.alignment = .right
+        qualityLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        qualityLabel.widthAnchor.constraint(equalToConstant: 42).isActive = true
+
+        let formatLabel = NSTextField(labelWithString: "Format:")
+        let qualityCaption = NSTextField(labelWithString: "JPEG quality:")
+        for label in [formatLabel, qualityCaption] {
+            label.alignment = .right
+            label.widthAnchor.constraint(equalToConstant: 88).isActive = true
+        }
+        let qualityControls = NSStackView(views: [quality, qualityLabel])
+        qualityControls.orientation = .horizontal
+        qualityControls.spacing = 8
+        quality.widthAnchor.constraint(equalToConstant: 170).isActive = true
+
+        let formatRow = NSStackView(views: [formatLabel, format])
+        formatRow.orientation = .horizontal
+        formatRow.alignment = .centerY
+        formatRow.spacing = 8
+        let qualityRow = NSStackView(views: [qualityCaption, qualityControls])
+        qualityRow.orientation = .horizontal
+        qualityRow.alignment = .centerY
+        qualityRow.spacing = 8
+        let stack = NSStackView(views: [formatRow, qualityRow])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = NSView(frame: CGRect(x: 0, y: 0, width: 330, height: 70))
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8)
+        ])
+        view = container
+        updateControls()
+    }
+
+    @objc private func formatChanged() {
+        options.format = ExportFormat.allCases[format.indexOfSelectedItem]
+        onChange(options)
+    }
+
+    @objc private func qualityChanged() {
+        options.jpegQuality = quality.doubleValue / 100
+        onChange(options)
+    }
+
+    private func updateControls() {
+        guard isViewLoaded else { return }
+        format.selectItem(at: ExportFormat.allCases.firstIndex(of: options.format) ?? 0)
+        quality.doubleValue = options.jpegQuality * 100
+        qualityLabel.stringValue = "\(Int((options.jpegQuality * 100).rounded()))%"
+        quality.isEnabled = options.format == .jpeg
+        qualityLabel.textColor = quality.isEnabled ? .labelColor : .disabledControlTextColor
     }
 }

@@ -3,6 +3,7 @@ import Foundation
 @MainActor
 final class SettingsStore {
     static let shared = SettingsStore()
+    static let disabledHistoryRetentionDays = -1
 
     private enum Key {
         static let completedOnboarding = "completedOnboarding"
@@ -11,6 +12,7 @@ final class SettingsStore {
         static let captureSoundEnabled = "captureSoundEnabled"
         static let launchAtLogin = "launchAtLogin"
         static let exportFormat = "exportFormat"
+        static let jpegQuality = "jpegQuality"
         static let mcpEnabled = "mcpEnabled"
         static let postCaptureActionPrefix = "postCaptureAction."
     }
@@ -25,6 +27,7 @@ final class SettingsStore {
             Key.captureSoundEnabled: true,
             Key.launchAtLogin: false,
             Key.exportFormat: ExportFormat.png.rawValue,
+            Key.jpegQuality: 0.9,
             Key.mcpEnabled: false
         ]
         for mode in CaptureMode.allCases {
@@ -41,6 +44,10 @@ final class SettingsStore {
     var historyRetentionDays: Int {
         get { defaults.integer(forKey: Key.historyRetentionDays) }
         set { defaults.set(newValue, forKey: Key.historyRetentionDays) }
+    }
+
+    var isHistoryEnabled: Bool {
+        historyRetentionDays != Self.disabledHistoryRetentionDays
     }
 
     var includeCursor: Bool {
@@ -61,6 +68,15 @@ final class SettingsStore {
     var exportFormat: ExportFormat {
         get { ExportFormat(rawValue: defaults.string(forKey: Key.exportFormat) ?? "") ?? .png }
         set { defaults.set(newValue.rawValue, forKey: Key.exportFormat) }
+    }
+
+    var jpegQuality: Double {
+        get { min(max(defaults.double(forKey: Key.jpegQuality), 0.1), 1) }
+        set { defaults.set(min(max(newValue, 0.1), 1), forKey: Key.jpegQuality) }
+    }
+
+    var exportOptions: ExportOptions {
+        ExportOptions(format: exportFormat, jpegQuality: jpegQuality)
     }
 
     var mcpEnabled: Bool {

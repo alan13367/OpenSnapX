@@ -1,5 +1,7 @@
 import AppKit
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import OpenSnapX
 
@@ -146,5 +148,66 @@ final class ImageRendererTests: XCTestCase {
         let output = try CoreGraphicsImageRenderer().render(source: ImagePayload(image: source), session: session, options: ExportOptions()).image
         XCTAssertEqual(output.width, 90)
         XCTAssertEqual(output.height, 70)
+    }
+
+    func testRenderCanSkipAnnotationFlattening() throws {
+        let source = try solidImage(width: 60, height: 60)
+        let annotation = Annotation(
+            kind: .redact,
+            frame: CanvasRect(CGRect(x: 0, y: 0, width: 60, height: 60)),
+            style: AnnotationStyle(strokeColor: .black, fillColor: .black)
+        )
+        let session = CaptureSession(
+            manifest: CaptureManifest(
+                id: UUID(), createdAt: .now, modifiedAt: .now, captureMode: .region,
+                pixelWidth: 60, pixelHeight: 60, displayScale: 1
+            ),
+            annotations: [annotation],
+            ocrResults: []
+        )
+
+        let flattened = try CoreGraphicsImageRenderer().render(
+            source: ImagePayload(image: source),
+            session: session,
+            options: ExportOptions(flattenAnnotations: true)
+        ).image
+        let unflattened = try CoreGraphicsImageRenderer().render(
+            source: ImagePayload(image: source),
+            session: session,
+            options: ExportOptions(flattenAnnotations: false)
+        ).image
+
+        XCTAssertLessThan(NSBitmapImageRep(cgImage: flattened).colorAt(x: 30, y: 30)!.redComponent, 0.1)
+        XCTAssertGreaterThan(NSBitmapImageRep(cgImage: unflattened).colorAt(x: 30, y: 30)!.redComponent, 0.9)
+    }
+
+    func testJPEGEncodingUsesRequestedTypeDPIAndColorProfile() throws {
+        let image = try solidImage(
+            width: 80,
+            height: 60,
+            colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!
+        )
+        let data = try ImageCodec.data(from: image, format: .jpeg, quality: 0.65, dpi: 144)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let properties = try XCTUnwrap(
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        )
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.jpeg.identifier)
+        XCTAssertEqual((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue, 144)
+        XCTAssertEqual((properties[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue, 144)
+        XCTAssertEqual(decoded.colorSpace?.name, CGColorSpace.displayP3)
+    }
+
+    @MainActor
+    func testExportFilenamesUseConsistentPreferredExtensions() {
+        let service = ExportService()
+        let date = Date(timeIntervalSince1970: 0)
+
+        XCTAssertTrue(service.defaultFilename(format: .png, date: date).hasSuffix(".png"))
+        XCTAssertTrue(service.defaultFilename(format: .jpeg, date: date).hasSuffix(".jpg"))
+        XCTAssertEqual(service.filename("Capture.png", for: .jpeg), "Capture.jpg")
+        XCTAssertEqual(service.filename("Capture.jpeg", for: .png), "Capture.png")
     }
 }

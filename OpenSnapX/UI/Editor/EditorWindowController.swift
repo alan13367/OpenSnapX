@@ -14,14 +14,18 @@ private struct EditorImageGeometry {
 
 @MainActor
 final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorToolbarControllerDelegate {
+    var isRetainedInHistory: Bool { retainsCaptureInHistory }
+
     private var session: CaptureSession
     private let sourceImage: CGImage
     private let historyStore: any HistoryStore
     private let renderer: any ImageRenderer
     private let ocrService: any OCRService
     private let exportService: ExportService
+    private let exportOptionsProvider: () -> ExportOptions
     private let onSessionSaved: (UUID) -> Void
     private let onDiscardCapture: (UUID) async throws -> Void
+    private let retainsCaptureInHistory: Bool
     private var initialPersistence: Task<Void, Error>?
     private let canvas: EditorCanvasView
     private let toolbar: EditorToolbarController
@@ -41,7 +45,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         renderer: any ImageRenderer,
         ocrService: any OCRService,
         exportService: ExportService,
+        exportOptionsProvider: @escaping () -> ExportOptions = { ExportOptions() },
         initialPersistence: Task<Void, Error>? = nil,
+        retainsCaptureInHistory: Bool = true,
         onSessionSaved: @escaping (UUID) -> Void,
         onDiscardCapture: @escaping (UUID) async throws -> Void
     ) {
@@ -51,7 +57,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         self.renderer = renderer
         self.ocrService = ocrService
         self.exportService = exportService
+        self.exportOptionsProvider = exportOptionsProvider
         self.initialPersistence = initialPersistence
+        self.retainsCaptureInHistory = retainsCaptureInHistory
         self.onSessionSaved = onSessionSaved
         self.onDiscardCapture = onDiscardCapture
         canvas = EditorCanvasView(
@@ -135,7 +143,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
-        guard !isDiscardingCapture else { return }
+        guard !isDiscardingCapture, retainsCaptureInHistory else { return }
         let session = self.session
         Task {
             guard (try? await waitForInitialPersistence()) != nil else { return }
@@ -229,6 +237,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         switch command {
         case .copyRendered: copyRendered()
         case .saveRendered: saveRendered()
+        case .shareRendered: shareRendered()
         case .undo: undo()
         case .redo: redo()
         case .clearAllEdits: clearAllEdits()
@@ -406,7 +415,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "Discard Capture?"
-        alert.informativeText = "This permanently removes the capture from history."
+        alert.informativeText = retainsCaptureInHistory
+            ? "This permanently removes the capture from history."
+            : "History is off. Closing this editor permanently discards the in-memory capture."
         alert.addButton(withTitle: "Discard").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
@@ -419,6 +430,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard !isDiscardingCapture else { return }
         isDiscardingCapture = true
         persistTask?.cancel()
+        guard retainsCaptureInHistory else {
+            window?.close()
+            return
+        }
         Task {
             do {
                 try await waitForInitialPersistence()
@@ -553,21 +568,47 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     @objc private func saveRendered() {
         Task {
             do {
+                let options = exportOptionsProvider().normalized
                 _ = try await exportService.save(
-                    try await renderedImage(),
+                    try await renderedImage(options: options),
+                    suggestedName: exportService.defaultFilename(
+                        format: options.format,
+                        date: session.manifest.createdAt
+                    ),
+                    options: options,
                     displayScale: session.manifest.displayScale
                 )
             } catch { present(error) }
         }
     }
 
-    private func renderedImage() async throws -> CGImage {
+    @objc private func shareRendered() {
+        let anchor = toolbar.sharingAnchor
+        Task {
+            do {
+                let options = exportOptionsProvider().normalized
+                try await exportService.share(
+                    try await renderedImage(options: options),
+                    suggestedName: exportService.defaultFilename(
+                        format: options.format,
+                        date: session.manifest.createdAt
+                    ),
+                    options: options,
+                    displayScale: session.manifest.displayScale,
+                    relativeTo: anchor.rect,
+                    of: anchor.view
+                )
+            } catch { present(error) }
+        }
+    }
+
+    private func renderedImage(options: ExportOptions = ExportOptions()) async throws -> CGImage {
         canvas.commitTextEditing()
         let renderer = self.renderer
         let source = ImagePayload(image: sourceImage)
         let session = self.session
         return try await Task.detached(priority: .userInitiated) {
-            try renderer.render(source: source, session: session, options: ExportOptions()).image
+            try renderer.render(source: source, session: session, options: options).image
         }.value
     }
 
@@ -583,6 +624,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 
     private func schedulePersist() {
+        guard retainsCaptureInHistory else { return }
         persistTask?.cancel()
         let session = self.session
         persistTask = Task {
@@ -602,6 +644,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard let initialPersistence else { return }
         try await initialPersistence.value
         self.initialPersistence = nil
+    }
+
+    func closeWithoutPersisting() {
+        isDiscardingCapture = true
+        persistTask?.cancel()
+        window?.close()
     }
 
     private func present(_ error: Error) {

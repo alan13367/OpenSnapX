@@ -29,4 +29,8 @@ enum PostCaptureAction: String, CaseIterable, Sendable {
     func isAvailable(for mode: CaptureMode) -> Bool {
         Self.availableActions(for: mode).contains(self)
     }
+
+    func resolvedForHistory(isEnabled: Bool) -> PostCaptureAction {
+        !isEnabled && self == .keepInHistoryOnly ? .openEditor : self
+    }
 }

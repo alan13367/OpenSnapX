@@ -1,14 +1,23 @@
 import CoreGraphics
 import Foundation
 
+struct HistoryStatistics: Equatable, Sendable {
+    var captureCount: Int
+    var totalBytes: Int64
+
+    static let empty = HistoryStatistics(captureCount: 0, totalBytes: 0)
+}
+
 protocol HistoryStore: Sendable {
     func create(from result: CaptureResult) async throws -> CaptureSession
     func list() async -> [CaptureSession]
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload)
     func save(_ session: CaptureSession) async throws
     func delete(id: UUID) async throws
+    func deleteAll() async throws
     func cleanup(retentionDays: Int) async
     func thumbnail(id: UUID) async throws -> ImagePayload
+    func statistics() async -> HistoryStatistics
 }
 
 actor LocalHistoryStore: HistoryStore {
@@ -113,11 +122,30 @@ actor LocalHistoryStore: HistoryStore {
         }
     }
 
+    func deleteAll() async throws {
+        try ensureRoot()
+        for url in try fileManager.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: nil
+        ) {
+            try fileManager.removeItem(at: url)
+        }
+    }
+
     func cleanup(retentionDays: Int) async {
         if retentionDays > 0 {
             let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? .distantPast
-            for session in await list() where session.manifest.createdAt < cutoff {
-                try? fileManager.removeItem(at: packageURL(for: session.id))
+            let packages = (try? fileManager.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for package in packages where package.pathExtension == "opensnapx" {
+                let expiryDate = (try? readSession(at: package).manifest.createdAt)
+                    ?? packageFallbackDate(package)
+                if let expiryDate, expiryDate < cutoff {
+                    try? fileManager.removeItem(at: package)
+                }
             }
         }
         guard let partials = try? fileManager.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil) else { return }
@@ -148,12 +176,80 @@ actor LocalHistoryStore: HistoryStore {
         return ImagePayload(image: thumbnail)
     }
 
+    func statistics() async -> HistoryStatistics {
+        guard (try? ensureRoot()) != nil,
+              let urls = try? fileManager.contentsOfDirectory(
+                  at: rootURL,
+                  includingPropertiesForKeys: [.isDirectoryKey],
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return .empty
+        }
+        var captureCount = 0
+        var totalBytes: Int64 = 0
+        for url in urls {
+            if url.pathExtension == "opensnapx", (try? readSession(at: url)) != nil {
+                captureCount += 1
+            }
+            totalBytes += byteCount(at: url)
+        }
+        return HistoryStatistics(captureCount: captureCount, totalBytes: totalBytes)
+    }
+
     private func packageURL(for id: UUID) -> URL {
         rootURL.appendingPathComponent("\(id.uuidString).opensnapx", isDirectory: true)
     }
 
     private func ensureRoot() throws {
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+    }
+
+    private func packageFallbackDate(_ url: URL) -> Date? {
+        guard let values = try? url.resourceValues(forKeys: [
+            .contentModificationDateKey,
+            .creationDateKey
+        ]) else {
+            return nil
+        }
+        return values.contentModificationDate ?? values.creationDate
+    }
+
+    private func byteCount(at url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .fileAllocatedSizeKey,
+            .totalFileAllocatedSizeKey,
+            .fileSizeKey
+        ]
+        guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+              values.isDirectory == true else {
+            return allocatedByteCount(at: url, keys: keys)
+        }
+        guard let enumerator = fileManager.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            total += allocatedByteCount(at: fileURL, keys: keys)
+        }
+        return total
+    }
+
+    private func allocatedByteCount(at url: URL, keys: Set<URLResourceKey>) -> Int64 {
+        guard let values = try? url.resourceValues(forKeys: keys),
+              values.isRegularFile == true else {
+            return 0
+        }
+        return Int64(
+            values.totalFileAllocatedSize
+                ?? values.fileAllocatedSize
+                ?? values.fileSize
+                ?? 0
+        )
     }
 
     @discardableResult

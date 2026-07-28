@@ -9,6 +9,7 @@ struct EditorToolbarStyle: Equatable {
 enum EditorToolbarCommand {
     case copyRendered
     case saveRendered
+    case shareRendered
     case undo
     case redo
     case clearAllEdits
