@@ -20,6 +20,8 @@ enum EditorToolbarCommand {
     case resizeImage(CGSize)
     case toggleRecognizedText
     case showBackdrop
+    case smartRedact
+    case enhanceScreenshot
 }
 
 @MainActor

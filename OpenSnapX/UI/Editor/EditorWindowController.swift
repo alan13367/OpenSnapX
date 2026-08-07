@@ -12,6 +12,17 @@ private struct EditorImageGeometry {
     var resize: ImageResizeConfiguration?
 }
 
+private struct EditorPresentation {
+    var annotations: [Annotation]
+    var backdrop: BackdropConfiguration
+}
+
+private struct EnhancePreviewImages: @unchecked Sendable {
+    var before: CGImage
+    var currentContent: CGImage
+    var proposedContent: CGImage
+}
+
 @MainActor
 final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorToolbarControllerDelegate {
     var isRetainedInHistory: Bool { retainsCaptureInHistory }
@@ -21,6 +32,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private let historyStore: any HistoryStore
     private let renderer: any ImageRenderer
     private let ocrService: any OCRService
+    private let sensitiveContentDetectionService: any SensitiveContentDetectionService
+    private let screenshotEnhancementService: any ScreenshotEnhancementService
     private let exportService: ExportService
     private let exportOptionsProvider: () -> ExportOptions
     private let onSessionSaved: (UUID) -> Void
@@ -35,7 +48,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
     private var backdropPanelController: BackdropPanelController?
+    private var smartRedactPanelController: SmartRedactPanelController?
+    private var enhanceScreenshotPanelController: EnhanceScreenshotPanelController?
     private var isDiscardingCapture = false
+    private var isPreparingEnhancement = false
     private var displayedCanvasMagnification: CGFloat = 1
 
     init(
@@ -44,6 +60,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         historyStore: any HistoryStore,
         renderer: any ImageRenderer,
         ocrService: any OCRService,
+        sensitiveContentDetectionService: any SensitiveContentDetectionService = VisionSensitiveContentDetectionService(),
+        screenshotEnhancementService: any ScreenshotEnhancementService = LocalScreenshotEnhancementService(),
         exportService: ExportService,
         exportOptionsProvider: @escaping () -> ExportOptions = { ExportOptions() },
         initialPersistence: Task<Void, Error>? = nil,
@@ -56,6 +74,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         self.historyStore = historyStore
         self.renderer = renderer
         self.ocrService = ocrService
+        self.sensitiveContentDetectionService = sensitiveContentDetectionService
+        self.screenshotEnhancementService = screenshotEnhancementService
         self.exportService = exportService
         self.exportOptionsProvider = exportOptionsProvider
         self.initialPersistence = initialPersistence
@@ -250,6 +270,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         case let .resizeImage(size): applyImageResize(to: size)
         case .toggleRecognizedText: toggleRecognizedText()
         case .showBackdrop: showBackdrop()
+        case .smartRedact: showSmartRedact()
+        case .enhanceScreenshot: showEnhanceScreenshot()
         }
     }
 
@@ -549,6 +571,194 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         window.beginSheet(panel) { [weak self] _ in
             self?.backdropPanelController = nil
         }
+    }
+
+    private func showSmartRedact() {
+        guard let window else { return }
+        if let smartRedactPanelController {
+            smartRedactPanelController.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        canvas.commitTextEditing()
+        let controller = SmartRedactPanelController(
+            image: sourceImage,
+            canvasSize: session.manifest.outputPixelSize,
+            existingAnnotations: session.annotations,
+            service: sensitiveContentDetectionService
+        ) { [weak self] suggestions, effect in
+            self?.applySmartRedactions(suggestions, effect: effect)
+        }
+        smartRedactPanelController = controller
+        guard let panel = controller.window else { return }
+        window.beginSheet(panel) { [weak self] _ in
+            self?.smartRedactPanelController = nil
+        }
+    }
+
+    private func applySmartRedactions(
+        _ suggestions: [SensitiveContentSuggestion],
+        effect: RedactionEffect
+    ) {
+        guard !suggestions.isEmpty else { return }
+        let additions = suggestions.map { suggestion in
+            Annotation(
+                kind: effect.annotationKind,
+                frame: suggestion.frame,
+                style: AnnotationStyle(
+                    strokeColor: .black,
+                    fillColor: effect == .solid ? .black : nil
+                )
+            )
+        }
+        replaceAnnotations(session.annotations + additions, actionName: "Smart Redact")
+        noticePresenter.show(
+            "Applied \(additions.count) redaction\(additions.count == 1 ? "" : "s") — Undo restores them",
+            style: .success
+        )
+    }
+
+    private func showEnhanceScreenshot() {
+        guard let window, !isPreparingEnhancement else { return }
+        if let enhanceScreenshotPanelController {
+            enhanceScreenshotPanelController.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        canvas.commitTextEditing()
+        isPreparingEnhancement = true
+        noticePresenter.show("Analyzing screenshot on this Mac…", style: .information)
+        let currentSession = session
+        let source = ImagePayload(image: sourceImage)
+        let canvasSize = session.manifest.outputPixelSize
+        let annotations = session.annotations
+        let renderer = self.renderer
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let suggestion = try await screenshotEnhancementService.propose(
+                    for: source,
+                    canvasSize: canvasSize,
+                    annotations: annotations
+                )
+                let previews = try await Task.detached(priority: .userInitiated) {
+                    try Self.makeEnhancementPreviews(
+                        source: source,
+                        session: currentSession,
+                        suggestion: suggestion,
+                        renderer: renderer
+                    )
+                }.value
+                guard !Task.isCancelled, self.window?.isVisible == true else {
+                    self.isPreparingEnhancement = false
+                    return
+                }
+                self.isPreparingEnhancement = false
+                self.noticePresenter.dismissImmediately()
+                let controller = EnhanceScreenshotPanelController(
+                    beforeImage: previews.before,
+                    currentContentImage: previews.currentContent,
+                    proposedContentImage: previews.proposedContent,
+                    suggestion: suggestion
+                ) { [weak self] suggestion in
+                    self?.applyEnhancement(suggestion)
+                }
+                self.enhanceScreenshotPanelController = controller
+                guard let panel = controller.window else { return }
+                window.beginSheet(panel) { [weak self] _ in
+                    self?.enhanceScreenshotPanelController = nil
+                }
+            } catch is CancellationError {
+                self.isPreparingEnhancement = false
+            } catch {
+                self.isPreparingEnhancement = false
+                self.present(error)
+            }
+        }
+    }
+
+    nonisolated private static func makeEnhancementPreviews(
+        source: ImagePayload,
+        session: CaptureSession,
+        suggestion: ScreenshotEnhancementSuggestion,
+        renderer: any ImageRenderer
+    ) throws -> EnhancePreviewImages {
+        let before = try renderer.render(
+            source: source,
+            session: session,
+            options: ExportOptions(flattenAnnotations: true)
+        ).image
+        var currentContentSession = session
+        currentContentSession.manifest.backdrop = BackdropConfiguration()
+        let currentContent = try renderer.render(
+            source: source,
+            session: currentContentSession,
+            options: ExportOptions(flattenAnnotations: true)
+        ).image
+        var proposedContentSession = currentContentSession
+        if let cropFrame = suggestion.cropFrame {
+            proposedContentSession.annotations.removeAll { $0.kind == .crop }
+            proposedContentSession.annotations.append(Annotation(kind: .crop, frame: cropFrame))
+        }
+        let proposedContent = try renderer.render(
+            source: source,
+            session: proposedContentSession,
+            options: ExportOptions(flattenAnnotations: true)
+        ).image
+        return EnhancePreviewImages(
+            before: before,
+            currentContent: currentContent,
+            proposedContent: proposedContent
+        )
+    }
+
+    private func applyEnhancement(_ suggestion: ScreenshotEnhancementSuggestion) {
+        let previous = EditorPresentation(
+            annotations: session.annotations,
+            backdrop: session.manifest.backdrop
+        )
+        window?.undoManager?.registerUndo(withTarget: self) { target in
+            target.replacePresentation(previous)
+        }
+        window?.undoManager?.setActionName("Enhance Screenshot")
+        var annotations = session.annotations
+        if let cropFrame = suggestion.cropFrame {
+            annotations.removeAll { $0.kind == .crop }
+            annotations.append(Annotation(kind: .crop, frame: cropFrame))
+        }
+        applyPresentation(EditorPresentation(
+            annotations: annotations,
+            backdrop: suggestion.backdrop
+        ))
+        noticePresenter.show("Screenshot enhanced — Undo restores it", style: .success)
+    }
+
+    private func replacePresentation(_ presentation: EditorPresentation) {
+        let current = EditorPresentation(
+            annotations: session.annotations,
+            backdrop: session.manifest.backdrop
+        )
+        window?.undoManager?.registerUndo(withTarget: self) { target in
+            target.replacePresentation(current)
+        }
+        window?.undoManager?.setActionName("Enhance Screenshot")
+        applyPresentation(presentation)
+    }
+
+    private func applyPresentation(_ presentation: EditorPresentation) {
+        session.annotations = presentation.annotations
+        session.manifest.backdrop = presentation.backdrop
+        canvas.annotations = presentation.annotations
+        schedulePersist()
+    }
+
+    private func replaceAnnotations(_ annotations: [Annotation], actionName: String) {
+        let current = session.annotations
+        window?.undoManager?.registerUndo(withTarget: self) { target in
+            target.replaceAnnotations(current, actionName: actionName)
+        }
+        window?.undoManager?.setActionName(actionName)
+        session.annotations = annotations
+        canvas.annotations = annotations
+        schedulePersist()
     }
 
     @objc private func copyRendered() {

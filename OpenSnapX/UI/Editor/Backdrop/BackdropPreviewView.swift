@@ -2,8 +2,8 @@ import AppKit
 
 @MainActor
 final class BackdropPreviewView: NSView {
-    private let image: NSImage
-    private let imagePixelSize: CGSize
+    private var image: NSImage
+    private var imagePixelSize: CGSize
     var configuration: BackdropConfiguration { didSet { needsDisplay = true } }
 
     init(image: CGImage, imagePixelSize: CGSize, configuration: BackdropConfiguration) {
@@ -18,6 +18,12 @@ final class BackdropPreviewView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func updateImage(_ image: CGImage, pixelSize: CGSize) {
+        self.image = NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height))
+        imagePixelSize = pixelSize
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)

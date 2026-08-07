@@ -31,6 +31,8 @@ final class AppCoordinator: NSObject {
     private let historyStore: any HistoryStore = LocalHistoryStore()
     private let renderer: any ImageRenderer = CoreGraphicsImageRenderer()
     private let ocrService: any OCRService = VisionOCRService()
+    private let sensitiveContentDetectionService: any SensitiveContentDetectionService = VisionSensitiveContentDetectionService()
+    private let screenshotEnhancementService: any ScreenshotEnhancementService = LocalScreenshotEnhancementService()
     private let scrollingEngine: any ScrollingCaptureEngine = AccelerateScrollingCaptureEngine()
     private let exportService = ExportService()
     private let captureSoundPlayer: any CaptureSoundPlaying = SystemCaptureSoundPlayer()
@@ -418,6 +420,8 @@ final class AppCoordinator: NSObject {
             historyStore: historyStore,
             renderer: renderer,
             ocrService: ocrService,
+            sensitiveContentDetectionService: sensitiveContentDetectionService,
+            screenshotEnhancementService: screenshotEnhancementService,
             exportService: exportService,
             exportOptionsProvider: { [settings] in settings.exportOptions },
             initialPersistence: initialPersistence,

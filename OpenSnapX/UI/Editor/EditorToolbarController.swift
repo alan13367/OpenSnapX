@@ -195,6 +195,14 @@ final class EditorToolbarController: NSViewController {
         more.setAccessibilityHelp("More tools")
         moreToolsButton = more
         stack.addArrangedSubview(more)
+        stack.addArrangedSubview(chromeSeparator())
+        stack.addArrangedSubview(chromeButton(
+            symbol: "wand.and.sparkles",
+            label: "Enhance Screenshot",
+            hint: "Improve crop and presentation"
+        ) { [weak self] in
+            self?.emit(.enhanceScreenshot)
+        })
         return stack
     }
 
@@ -440,6 +448,11 @@ final class EditorToolbarController: NSViewController {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        let smartRedact = NSMenuItem(title: "Smart Redact…", action: #selector(showSmartRedact), keyEquivalent: "")
+        smartRedact.target = self
+        smartRedact.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: smartRedact.title)
+        smartRedact.toolTip = "Find sensitive text and faces on this Mac"
+        menu.addItem(smartRedact)
         let recognizeTitle = isOCRSelectionActive
             ? "Hide Text Selection"
             : (hasOCRResults ? "Select Recognized Text" : "Recognize Text")
@@ -465,6 +478,7 @@ final class EditorToolbarController: NSViewController {
 
     @objc private func toggleRecognizedText() { emit(.toggleRecognizedText) }
     @objc private func showBackdrop() { emit(.showBackdrop) }
+    @objc private func showSmartRedact() { emit(.smartRedact) }
 
     @objc private func styleChanged() {
         style.color = RGBAColor(colorWell.color)

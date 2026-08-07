@@ -18,6 +18,8 @@ OpenSnapX is a native, local-first screenshot and annotation utility for macOS. 
 - Clipboard, PNG/JPEG Save and Share with default format/quality settings plus per-save format overrides
 - Seven-day local editable image history with automatic cleanup, storage visibility, explicit clearing, and an off mode for new captures
 - Non-destructive arrows, lines, shapes, text, pen, highlight, counters, blur, pixelate, solid redaction, and crop
+- Smart Redact review for on-device detection of sensitive text and faces, with optional Apple Intelligence classification on supported Macs
+- One-click Enhance Screenshot recommendations for conservative border trimming and adaptive presentation backdrops
 - Undo/redo, zoom, non-destructive image resizing, annotation movement/duplication, pinned images, and focused backdrop styling
 - User-guided scrolling capture with local overlap validation and stitching
 - Menu-bar operation and global screenshot shortcuts without Accessibility permission
@@ -103,7 +105,37 @@ The MCP server is disabled by default. When enabled, its state appears as a sepa
 
 Communication uses a Unix domain socket restricted to the current macOS user and a stdio connector—no TCP listener or Internet access. While MCP is enabled, any process running as that user can connect and invoke the exposed tools; access is not restricted to a particular configured agent, and requests do not require per-request confirmation. Agents can target a unique capturable window by ID, app/title query, or exact bundle ID and can optionally select a normalized region. OCR runs on the original-resolution full-window or cropped pixels. Screenshots are returned only when the client explicitly requests one, retain their original pixel density, and are never added to OpenSnapX history.
 
-Use **Settings → AI Agents → Install Agent Skill…** to install `.agents/skills/opensnapx-ocr` globally (the default) or in a selected project. OpenSnapX asks before writing outside its sandbox and does not silently edit MCP client configuration. The installed skill documents a context-efficient workflow: capture directly by app/title when the match is unique, use bounded available-only discovery when refinement is needed, crop noisy windows before OCR, omit block geometry by default, and request PNG data only for explicit visual analysis. MCP-capable hosts should register `scripts/connect.sh`; agents without native MCP registration can use the concise `scripts/call.sh` one-shot helper.
+Use **Settings → AI Agents → Install Agent Skill…** to install `.agents/skills/opensnapx-ocr` globally (the default) or in a selected project. OpenSnapX asks before writing outside its sandbox and does not silently edit MCP client configuration. The installed skill documents a context-efficient workflow: capture directly by app/title when the match is unique, use bounded available-only discovery when refinement is needed, crop noisy windows before OCR, omit block geometry by default, and request PNG data only for explicit visual analysis. MCP-capable hosts should register `scripts/connect.sh` (not the one-shot `call.sh` helper). Agents without native MCP registration can use `scripts/call.sh` instead.
+
+Point the host at an absolute path to `connect.sh`. After a global skill install that is usually `~/.agents/skills/opensnapx-ocr/scripts/connect.sh`.
+
+**Cursor / Claude Code–style hosts** (`mcpServers`):
+
+```json
+{
+  "mcpServers": {
+    "opensnapx": {
+      "command": "/Users/you/.agents/skills/opensnapx-ocr/scripts/connect.sh"
+    }
+  }
+}
+```
+
+**OpenCode** (`~/.config/opencode/opencode.json` or `opencode.jsonc`):
+
+```json
+{
+  "mcp": {
+    "opensnapx": {
+      "type": "local",
+      "command": ["/Users/you/.agents/skills/opensnapx-ocr/scripts/connect.sh"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Reload the MCP client after editing. When registration succeeds, `opensnapx_status`, `opensnapx_list_windows`, and `opensnapx_capture_window_ocr` appear as native tools.
 
 Only Screen Recording permission is required. Accessibility permission is not requested because OpenSnapX does not focus, unminimize, or control other apps.
 
@@ -116,6 +148,8 @@ The Xcode project is generated from `project.yml`. Edit that source file and run
 ## Privacy and security
 
 OpenSnapX makes no network requests. Captures and OCR remain on the Mac. Editable source images created by normal image-capture workflows are retained for seven days by default—even after an exported image has been redacted—unless the history entry is deleted sooner. History can be turned off for new captures; existing entries remain until explicitly cleared. Capture Text, MCP images, and editor sessions created while History is off are processed in memory and are not retained by OpenSnapX. Share-sheet exports use a sandboxed temporary file that is deleted after ten minutes. See [PRIVACY.md](PRIVACY.md).
+
+Smart Redact and Enhance Screenshot also run locally. Smart Redact uses Vision on macOS 14 and later and can supplement its review with Apple's on-device Foundation Model when that model is available on macOS 26 or later. Suggestions that are not applied are not saved.
 
 ## Contributing
 

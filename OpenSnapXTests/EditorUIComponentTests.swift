@@ -134,6 +134,97 @@ final class EditorUIComponentTests: XCTestCase {
         XCTAssertTrue(delegate.receivedShare)
     }
 
+    func testEditorToolbarExposesEnhanceScreenshotAction() throws {
+        let delegate = EditorToolbarDelegateSpy()
+        let controller = EditorToolbarController(
+            originalPixelSize: CGSize(width: 640, height: 480),
+            currentPixelSize: CGSize(width: 640, height: 480),
+            displayScale: 2,
+            showsLogicalImageSize: true
+        )
+        controller.delegate = delegate
+        controller.loadViewIfNeeded()
+        let enhance = try XCTUnwrap(findSubview(of: NSButton.self, in: controller.view) {
+            $0.accessibilityLabel() == "Enhance Screenshot"
+        })
+
+        enhance.performClick(nil)
+
+        XCTAssertTrue(delegate.receivedEnhance)
+    }
+
+    func testEnhanceReviewAppliesProposedPresentation() throws {
+        let image = try solidImage(width: 120, height: 80)
+        var backdrop = BackdropConfiguration()
+        backdrop.isEnabled = true
+        backdrop.padding = 40
+        let suggestion = ScreenshotEnhancementSuggestion(
+            cropFrame: CanvasRect(CGRect(x: 5, y: 5, width: 110, height: 70)),
+            backdrop: backdrop
+        )
+        var applied: ScreenshotEnhancementSuggestion?
+        let controller = EnhanceScreenshotPanelController(
+            beforeImage: image,
+            currentContentImage: image,
+            proposedContentImage: image,
+            suggestion: suggestion
+        ) { applied = $0 }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        content.layoutSubtreeIfNeeded()
+        let apply = try XCTUnwrap(findSubview(of: NSButton.self, in: content) {
+            $0.title == "Apply Enhancement"
+        })
+
+        apply.performClick(nil)
+
+        XCTAssertEqual(applied?.cropFrame, suggestion.cropFrame)
+        XCTAssertEqual(applied?.backdrop, backdrop)
+    }
+
+    func testSmartRedactPreselectsStandardFindingsAndLeavesPossibleFindingsUnchecked() async throws {
+        let image = try solidImage(width: 120, height: 80)
+        let high = SensitiveContentSuggestion(
+            category: .email,
+            frame: CanvasRect(CGRect(x: 10, y: 10, width: 30, height: 12)),
+            maskedLabel: "a•••@example.com",
+            confidence: .high,
+            source: .standard
+        )
+        let possible = SensitiveContentSuggestion(
+            category: .personName,
+            frame: CanvasRect(CGRect(x: 50, y: 10, width: 30, height: 12)),
+            maskedLabel: "Name — A•••",
+            confidence: .possible,
+            source: .appleIntelligence
+        )
+        var applied: ([SensitiveContentSuggestion], RedactionEffect)?
+        let controller = SmartRedactPanelController(
+            image: image,
+            canvasSize: CGSize(width: 120, height: 80),
+            existingAnnotations: [],
+            service: SensitiveContentDetectionServiceStub(result: SensitiveContentDetectionResult(
+                suggestions: [high, possible],
+                usedAppleIntelligence: true
+            ))
+        ) { suggestions, effect in
+            applied = (suggestions, effect)
+        }
+        for _ in 0..<10 { await Task.yield() }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        content.layoutSubtreeIfNeeded()
+        let possibleButton = try XCTUnwrap(findSubview(of: NSButton.self, in: content) {
+            $0.title.hasPrefix("Possible:")
+        })
+        let apply = try XCTUnwrap(findSubview(of: NSButton.self, in: content) {
+            $0.title == "Apply Selected"
+        })
+
+        XCTAssertEqual(possibleButton.state, .off)
+        apply.performClick(nil)
+        XCTAssertEqual(applied?.0.map(\.id), [high.id])
+        XCTAssertEqual(applied?.1, .pixelate)
+    }
+
     func testMemoryOnlyEditorDoesNotPersistWhenClosed() async throws {
         let history = EditorHistoryStoreSpy()
         let image = try solidImage(width: 64, height: 48)
@@ -204,11 +295,26 @@ final class EditorUIComponentTests: XCTestCase {
 @MainActor
 private final class EditorToolbarDelegateSpy: EditorToolbarControllerDelegate {
     private(set) var receivedShare = false
+    private(set) var receivedEnhance = false
 
     func editorToolbar(_ toolbar: EditorToolbarController, perform command: EditorToolbarCommand) {
         if case .shareRendered = command {
             receivedShare = true
+        } else if case .enhanceScreenshot = command {
+            receivedEnhance = true
         }
+    }
+}
+
+private struct SensitiveContentDetectionServiceStub: SensitiveContentDetectionService {
+    var result: SensitiveContentDetectionResult
+
+    func detect(
+        in image: ImagePayload,
+        canvasSize: CGSize,
+        existingAnnotations: [Annotation]
+    ) async throws -> SensitiveContentDetectionResult {
+        result
     }
 }
 
