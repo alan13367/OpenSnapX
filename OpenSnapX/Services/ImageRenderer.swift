@@ -38,12 +38,26 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         let visibleAnnotations = options.flattenAnnotations
             ? session.annotations.filter { $0.kind != .crop }
             : []
+        // Effects are sized from the capture's display scale and the non-destructive
+        // resize, exactly like the editor preview.
+        let effectStrength = AnnotationEffects.strength(
+            displayScale: session.manifest.displayScale,
+            imageScale: AnnotationEffects.resizeScale(
+                sourcePixelSize: CGSize(
+                    width: session.manifest.pixelWidth,
+                    height: session.manifest.pixelHeight
+                ),
+                outputPixelSize: session.manifest.outputPixelSize
+            )
+        )
         let annotated = visibleAnnotations.isEmpty
             ? cropped
             : try drawAnnotations(
                 on: cropped,
+                fullImage: sourceImage,
                 annotations: visibleAnnotations,
-                cropOrigin: crop.origin
+                cropOrigin: crop.origin,
+                effectStrength: effectStrength
             )
         let final = session.manifest.backdrop.isEnabled
             ? try drawBackdrop(around: annotated, configuration: session.manifest.backdrop)
@@ -51,9 +65,20 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         return ImagePayload(image: final)
     }
 
-    private func drawAnnotations(on source: CGImage, annotations: [Annotation], cropOrigin: CGPoint) throws -> CGImage {
-        guard let colorSpace = source.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
+    /// - Parameters:
+    ///   - source: the cropped image that is drawn into and returned.
+    ///   - fullImage: the uncropped (resized) image. Blur and pixelate filter this,
+    ///     as the editor preview does, so pixels just outside a crop still feed
+    ///     the blur at the crop boundary.
+    private func drawAnnotations(
+        on source: CGImage,
+        fullImage: CGImage,
+        annotations: [Annotation],
+        cropOrigin: CGPoint,
+        effectStrength: AnnotationEffects.Strength
+    ) throws -> CGImage {
+        let colorSpace = ImageCodec.bitmapColorSpace(for: source)
+        guard let context = CGContext(
                 data: nil,
                 width: source.width,
                 height: source.height,
@@ -66,42 +91,73 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         let bounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
         context.draw(source, in: bounds)
 
-        for annotation in annotations where annotation.kind == .blur || annotation.kind == .pixelate {
-            applyEffect(annotation, cropOrigin: cropOrigin, source: source, to: context)
+        for annotation in annotations where AnnotationEffects.supports(annotation.kind) {
+            applyEffect(
+                annotation,
+                cropOrigin: cropOrigin,
+                fullImage: fullImage,
+                strength: effectStrength,
+                croppedSize: CGSize(width: source.width, height: source.height),
+                to: context
+            )
         }
 
-        for annotation in annotations where annotation.kind != .blur && annotation.kind != .pixelate {
+        for annotation in annotations where !AnnotationEffects.supports(annotation.kind) {
             drawVector(annotation, cropOrigin: cropOrigin, canvasHeight: bounds.height, in: context)
         }
         guard let result = context.makeImage() else { throw OpenSnapXError.captureFailed("Could not finish annotation rendering.") }
         return result
     }
 
-    private func applyEffect(_ annotation: Annotation, cropOrigin: CGPoint, source: CGImage, to context: CGContext) {
-        let frame = annotation.frame.cgRect.offsetBy(dx: -cropOrigin.x, dy: -cropOrigin.y)
-        let imageBounds = CGRect(x: 0, y: 0, width: source.width, height: source.height)
-        let topLeftFrame = frame.intersection(imageBounds)
-        guard !topLeftFrame.isEmpty else { return }
-        let ciRect = CGRect(
-            x: topLeftFrame.minX,
-            y: imageBounds.height - topLeftFrame.maxY,
-            width: topLeftFrame.width,
-            height: topLeftFrame.height
-        )
-        var region = CIImage(cgImage: source).cropped(to: ciRect)
-        if annotation.kind == .blur {
-            region = region.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 12]).cropped(to: ciRect)
-        } else {
-            region = region.applyingFilter("CIPixellate", parameters: [kCIInputScaleKey: 14]).cropped(to: ciRect)
+    private func applyEffect(
+        _ annotation: Annotation,
+        cropOrigin: CGPoint,
+        fullImage: CGImage,
+        strength: AnnotationEffects.Strength,
+        croppedSize: CGSize,
+        to context: CGContext
+    ) {
+        // Everything below is in top-left pixel coordinates of the uncropped image.
+        let croppedBounds = CGRect(origin: cropOrigin, size: croppedSize)
+        let visible = annotation.frame.cgRect.standardized.intersection(croppedBounds)
+        guard !visible.isNull, !visible.isEmpty,
+              let effect = AnnotationEffects.render(
+                  kind: annotation.kind,
+                  from: fullImage,
+                  region: visible,
+                  strength: strength,
+                  context: ciContext
+              ) else { return }
+
+        func destination(_ rect: CGRect) -> CGRect {
+            CGRect(
+                x: rect.minX - cropOrigin.x,
+                y: croppedSize.height - (rect.maxY - cropOrigin.y),
+                width: rect.width,
+                height: rect.height
+            )
         }
-        guard let effect = ciContext.createCGImage(region, from: ciRect) else { return }
         context.saveGState()
-        context.clip(to: ciRect)
-        context.draw(effect, in: ciRect)
+        context.clip(to: destination(visible))
+        context.draw(effect.image, in: destination(effect.rect))
         context.restoreGState()
     }
 
     private func drawVector(_ annotation: Annotation, cropOrigin: CGPoint, canvasHeight: CGFloat, in context: CGContext) {
+        if annotation.kind == .text {
+            drawRichText(annotation, cropOrigin: cropOrigin, canvasHeight: canvasHeight, context: context)
+            return
+        }
+        // AnnotationPainter works in canvas space (top-left origin); map it onto
+        // this bottom-left bitmap, shifted by the crop.
+        context.saveGState()
+        context.translateBy(x: -cropOrigin.x, y: canvasHeight + cropOrigin.y)
+        context.scaleBy(x: 1, y: -1)
+        AnnotationPainter.draw(annotation, in: context)
+        context.restoreGState()
+    }
+
+    private func drawRichText(_ annotation: Annotation, cropOrigin: CGPoint, canvasHeight: CGFloat, context: CGContext) {
         let topLeftFrame = annotation.frame.cgRect.offsetBy(dx: -cropOrigin.x, dy: -cropOrigin.y)
         let frame = CGRect(
             x: topLeftFrame.minX,
@@ -109,86 +165,13 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
             width: topLeftFrame.width,
             height: topLeftFrame.height
         )
-        let style = annotation.style
-        context.saveGState()
-        context.setAlpha(style.opacity)
-        context.setStrokeColor(style.strokeColor.cgColor)
-        context.setLineWidth(style.lineWidth)
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        if let fill = style.fillColor { context.setFillColor(fill.cgColor) }
-
-        switch annotation.kind {
-        case .line, .arrow:
-            let start = annotation.points.first?.cgPoint ?? CGPoint(x: frame.minX, y: frame.minY)
-            let end = annotation.points.last?.cgPoint ?? CGPoint(x: frame.maxX, y: frame.maxY)
-            let shiftedStart = CGPoint(x: start.x - cropOrigin.x, y: canvasHeight - (start.y - cropOrigin.y))
-            let shiftedEnd = CGPoint(x: end.x - cropOrigin.x, y: canvasHeight - (end.y - cropOrigin.y))
-            context.move(to: shiftedStart)
-            context.addLine(to: shiftedEnd)
-            context.strokePath()
-            if annotation.kind == .arrow, style.arrowHead != .none {
-                drawArrowHead(from: shiftedStart, to: shiftedEnd, width: style.lineWidth, in: context)
-                if style.arrowHead == .both { drawArrowHead(from: shiftedEnd, to: shiftedStart, width: style.lineWidth, in: context) }
-            }
-        case .rectangle:
-            if style.fillColor != nil { context.fill(frame) }
-            context.stroke(frame)
-        case .ellipse:
-            if style.fillColor != nil { context.fillEllipse(in: frame) }
-            context.strokeEllipse(in: frame)
-        case .pen, .highlighter:
-            guard let first = annotation.points.first else { break }
-            context.setAlpha(annotation.kind == .highlighter ? min(style.opacity, 0.38) : style.opacity)
-            context.move(to: CGPoint(x: first.x - cropOrigin.x, y: canvasHeight - (first.y - cropOrigin.y)))
-            for point in annotation.points.dropFirst() {
-                context.addLine(to: CGPoint(x: point.x - cropOrigin.x, y: canvasHeight - (point.y - cropOrigin.y)))
-            }
-            context.strokePath()
-        case .redact:
-            context.setFillColor((style.fillColor ?? .black).cgColor)
-            context.fill(frame)
-        case .counter:
-            context.setFillColor(style.strokeColor.cgColor)
-            context.fillEllipse(in: frame)
-            drawText(String(annotation.counter ?? 1), in: frame, color: .white, size: style.fontSize, context: context)
-        case .text:
-            drawRichText(annotation, in: frame, context: context)
-        case .blur, .pixelate, .crop:
-            break
+        if annotation.style.textEffect == .pill {
+            context.saveGState()
+            context.translateBy(x: -cropOrigin.x, y: canvasHeight + cropOrigin.y)
+            context.scaleBy(x: 1, y: -1)
+            AnnotationPainter.drawPill(for: annotation, in: context)
+            context.restoreGState()
         }
-        context.restoreGState()
-    }
-
-    private func drawArrowHead(from start: CGPoint, to end: CGPoint, width: CGFloat, in context: CGContext) {
-        let angle = atan2(end.y - start.y, end.x - start.x)
-        let length = max(14, width * 4)
-        let spread = CGFloat.pi / 7
-        context.move(to: end)
-        context.addLine(to: CGPoint(x: end.x - length * cos(angle - spread), y: end.y - length * sin(angle - spread)))
-        context.move(to: end)
-        context.addLine(to: CGPoint(x: end.x - length * cos(angle + spread), y: end.y - length * sin(angle + spread)))
-        context.strokePath()
-    }
-
-    private func drawText(_ text: String, in frame: CGRect, color: RGBAColor, size: Double, context: CGContext) {
-        context.saveGState()
-        let font = CTFontCreateWithName("SF Pro" as CFString, size, nil)
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color.cgColor
-        ]
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
-        let typographicWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        context.textPosition = CGPoint(
-            x: frame.minX + max(0, (frame.width - typographicWidth) / 2),
-            y: frame.minY + max(0, (frame.height - size) / 2)
-        )
-        CTLineDraw(line, context)
-        context.restoreGState()
-    }
-
-    private func drawRichText(_ annotation: Annotation, in frame: CGRect, context: CGContext) {
         let fallback = RichTextStyle(
             fontFamily: "SF Pro",
             fontSize: annotation.style.fontSize,
@@ -226,26 +209,43 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         )
 
         context.saveGState()
-        context.clip(to: frame)
+        if annotation.style.textEffect == .shadow {
+            // Outset the clip so the shadow is not cut off at the frame edge.
+            let em = CGFloat(AnnotationPainter.primaryFontSize(of: annotation))
+            context.clip(to: frame.insetBy(dx: -em, dy: -em))
+            AnnotationPainter.applyTextShadow(for: annotation, in: context)
+        } else if annotation.style.textEffect == .outline {
+            let em = CGFloat(AnnotationPainter.primaryFontSize(of: annotation))
+            context.clip(to: frame.insetBy(dx: -em * 0.2, dy: -em * 0.2))
+        } else {
+            context.clip(to: frame)
+        }
         context.textMatrix = .identity
         drawTextDecorations(in: coreTextFrame, context: context, drawBackgrounds: true)
+        if annotation.style.textEffect == .outline {
+            CTFrameDraw(outlineFrame(for: attributed, annotation: annotation, path: path), context)
+        }
         CTFrameDraw(coreTextFrame, context)
         drawTextDecorations(in: coreTextFrame, context: context, drawBackgrounds: false)
         context.restoreGState()
     }
 
+    /// Same layout as the fill pass, stroke only, in the contrasting outline color.
+    private func outlineFrame(for attributed: NSAttributedString, annotation: Annotation, path: CGPath) -> CTFrame {
+        let outline = NSMutableAttributedString(attributedString: attributed)
+        let range = NSRange(location: 0, length: outline.length)
+        outline.removeAttribute(.underlineStyle, range: range)
+        outline.addAttributes([
+            NSAttributedString.Key(kCTStrokeColorAttributeName as String): AnnotationPainter.outlineColor(for: annotation).cgColor,
+            NSAttributedString.Key(kCTStrokeWidthAttributeName as String): AnnotationPainter.outlineStrokePercent
+        ], range: range)
+        let framesetter = CTFramesetterCreateWithAttributedString(outline)
+        return CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: outline.length), path, nil)
+    }
+
     private func coreTextAttributes(for style: RichTextStyle) -> [NSAttributedString.Key: Any] {
-        let baseFont = CTFontCreateWithName(style.fontFamily as CFString, max(1, style.fontSize), nil)
-        var traits: CTFontSymbolicTraits = []
-        if style.isBold { traits.insert(.traitBold) }
-        if style.isItalic { traits.insert(.traitItalic) }
-        let font = CTFontCreateCopyWithSymbolicTraits(
-            baseFont,
-            max(1, style.fontSize),
-            nil,
-            traits,
-            traits
-        ) ?? baseFont
+        // Same resolution as the editor preview (see RichTextFontResolver).
+        let font = RichTextFontResolver.ctFont(for: style)
 
         var alignment: CTTextAlignment
         switch style.alignment {
@@ -345,8 +345,8 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         case .sixteenByNine:
             outputSize = fittedCanvas(content: naturalSize, aspect: 16.0 / 9.0)
         }
-        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
+        let colorSpace = ImageCodec.bitmapColorSpace(for: image)
+        guard let context = CGContext(
                 data: nil,
                 width: Int(ceil(outputSize.width)),
                 height: Int(ceil(outputSize.height)),

@@ -243,6 +243,8 @@ final class AppCoordinator: NSObject {
                     let screen = DisplayGeometry.screen(containing: NSEvent.mouseLocation) ?? NSScreen.main
                     let displayID = screen.flatMap(DisplayGeometry.displayID(for:))
                     result = try await captureService.capture(CaptureRequest(mode: .display, includeCursor: settings.includeCursor, displayID: displayID))
+                } else if mode == .region || mode == .text, settings.freezeScreenWhileSelecting {
+                    result = try await captureFrozenSelection(mode: mode)
                 } else {
                     let candidates = mode == .window || mode == .region
                         ? try await captureService.availableWindows()
@@ -292,6 +294,49 @@ final class AppCoordinator: NSObject {
                 present(error)
             }
         }
+    }
+
+    /// Area/text capture against a frozen desktop: snapshot every display first, select
+    /// on the frozen frames, then crop. The snapshot lives only inside this function so
+    /// its frames are released as soon as the selection finishes or is cancelled.
+    private func captureFrozenSelection(mode: CaptureMode) async throws -> CaptureResult {
+        var snapshot: DesktopSnapshot?
+        do {
+            snapshot = try await captureService.captureDesktopSnapshot(includeCursor: settings.includeCursor)
+        } catch {
+            // Freezing is an enhancement: fall back to selecting on the live desktop.
+            logger.error("Freeze failed, selecting on the live screen: \(error.localizedDescription, privacy: .public)")
+            snapshot = nil
+        }
+        let candidates = mode == .region ? try await captureService.availableWindows() : []
+        let selection = try await overlayController.select(
+            mode: mode,
+            candidates: candidates,
+            snapshot: snapshot
+        )
+        if selection.mode == .window {
+            // Window snapping captures the window itself, independent of occlusion,
+            // so the frozen frames are no longer needed.
+            snapshot = nil
+            return try await captureService.capture(CaptureRequest(
+                mode: .window,
+                includeCursor: settings.includeCursor,
+                displayID: selection.displayID,
+                selection: selection.pixelRect,
+                windowID: selection.windowID
+            ))
+        }
+        if let snapshot {
+            return try captureService.crop(snapshot, to: selection.screenRect.cgRect, mode: mode)
+        }
+        return try await captureService.capture(CaptureRequest(
+            mode: mode,
+            includeCursor: settings.includeCursor,
+            displayID: selection.displayID,
+            selection: selection.pixelRect,
+            screenSelection: selection.screenRect,
+            windowID: selection.windowID
+        ))
     }
 
     private func playCaptureSoundIfNeeded(for mode: CaptureMode) {
@@ -463,7 +508,9 @@ final class AppCoordinator: NSObject {
             }
         }
         controller.onPin = { [weak self] id in
-            self?.withHistoryImage(id: id) { image, _ in self?.pinnedController.pin(image) }
+            self?.withHistoryImage(id: id) { image, displayScale in
+                self?.pinnedController.pin(image, displayScale: displayScale)
+            }
         }
         controller.onDelete = { [weak self] ids in self?.deleteHistory(ids: ids) }
         historyController = controller

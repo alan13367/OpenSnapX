@@ -20,15 +20,23 @@ final class ExportService {
         let requestID = copyRequestID
         let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
         let payload = ImagePayload(image: image)
-        let data = try? await Task.detached(priority: .userInitiated) {
-            try ImageCodec.data(from: payload.image, format: .png, dpi: dpi)
+        let encoded = try? await Task.detached(priority: .userInitiated) {
+            (
+                png: try ImageCodec.data(from: payload.image, format: .png, dpi: dpi),
+                tiff: try ImageCodec.tiffData(from: payload.image, dpi: dpi)
+            )
         }.value
         guard requestID == copyRequestID, !Task.isCancelled else { return }
 
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        if let data {
-            pasteboard.setData(data, forType: .png)
+        if let encoded {
+            // One item, PNG first: lossless and compact for apps that accept it,
+            // TIFF for apps that only read the legacy image type.
+            let item = NSPasteboardItem()
+            item.setData(encoded.png, forType: .png)
+            item.setData(encoded.tiff, forType: .tiff)
+            pasteboard.writeObjects([item])
         } else {
             pasteboard.writeObjects([NSImage(
                 cgImage: image,

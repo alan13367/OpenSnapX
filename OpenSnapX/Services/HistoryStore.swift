@@ -103,11 +103,52 @@ actor LocalHistoryStore: HistoryStore {
             .sorted { $0.manifest.createdAt > $1.manifest.createdAt }
     }
 
+    /// Diagnostic for tests: how many packages the last `recent(limit:)` decoded.
+    private(set) var lastRecentDecodeCount = 0
+
+    /// Slack, in seconds, allowed between a package's filesystem date and its
+    /// manifest `createdAt` (timestamp granularity, clock adjustments).
+    private static let recentDateSlack: TimeInterval = 5
+
+    /// Newest-first by `manifest.createdAt`, decoding only as many packages as needed.
+    ///
+    /// Trade-off: the authoritative order is `manifest.createdAt`, which can only
+    /// be read by decoding a package. Packages are visited in descending
+    /// filesystem creation date instead (one cheap directory enumeration) and
+    /// decoding stops once the next candidate cannot beat the `limit`-th newest
+    /// manifest date found so far. That stop rule relies on the invariant that a
+    /// package directory is created at or after the capture it stores
+    /// (`createdAt <= creationDate + slack`), which `create(from:)` guarantees.
+    /// If the invariant is broken (system clock set backwards, hand-edited
+    /// manifests) a package whose filesystem date is older than its manifest date
+    /// could be missed in the menu; `list()` always remains exact. Packages with
+    /// no readable filesystem date are always decoded.
     func recent(limit: Int) async -> [CaptureSession] {
-        guard limit > 0 else { return [] }
-        // list() already sorts newest-first; prefix avoids callers loading everything
-        // into menus when only a handful of rows are shown.
-        return Array(await list().prefix(limit))
+        lastRecentDecodeCount = 0
+        guard limit > 0, (try? ensureRoot()) != nil else { return [] }
+        let urls = (try? fileManager.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let candidates = urls.map { url -> (url: URL, date: Date) in
+            let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+            return (url, values?.creationDate ?? values?.contentModificationDate ?? .distantFuture)
+        }.sorted { $0.date > $1.date }
+
+        var found: [CaptureSession] = []
+        for candidate in candidates {
+            if found.count >= limit {
+                let threshold = found[limit - 1].manifest.createdAt
+                if candidate.date.addingTimeInterval(Self.recentDateSlack) < threshold { break }
+            }
+            lastRecentDecodeCount += 1
+            guard let session = try? readSession(at: candidate.url) else { continue }
+            found.append(session)
+            found.sort { $0.manifest.createdAt > $1.manifest.createdAt }
+            if found.count > limit { found.removeLast() }
+        }
+        return found
     }
 
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload) {

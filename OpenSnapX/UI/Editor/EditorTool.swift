@@ -51,6 +51,46 @@ enum EditorTool: String, CaseIterable {
         }
     }
 
+    var displayName: String {
+        switch self {
+        case .select: "Select"
+        case .arrow: "Arrow"
+        case .line: "Line"
+        case .rectangle: "Rectangle"
+        case .ellipse: "Ellipse"
+        case .text: "Text"
+        case .pen: "Pen"
+        case .highlighter: "Highlighter"
+        case .counter: "Step Number"
+        case .blur: "Blur"
+        case .pixelate: "Pixelate"
+        case .redact: "Redact"
+        case .crop: "Crop"
+        }
+    }
+
+    /// Single-key shortcut, shown in tooltips and the shortcut guide.
+    var shortcutKey: String {
+        switch self {
+        case .select: "v"
+        case .arrow: "a"
+        case .line: "l"
+        case .rectangle: "r"
+        case .ellipse: "o"
+        case .text: "t"
+        case .pen: "p"
+        case .highlighter: "h"
+        case .counter: "n"
+        case .blur: "b"
+        case .pixelate: "x"
+        case .redact: "k"
+        case .crop: "c"
+        }
+    }
+
+    /// Tooltip text: what the tool does and its key.
+    var tooltip: String { "\(hint) (\(shortcutKey.uppercased()))" }
+
     var usesStrokeWidth: Bool {
         switch self {
         case .arrow, .line, .rectangle, .ellipse, .pen, .highlighter: true

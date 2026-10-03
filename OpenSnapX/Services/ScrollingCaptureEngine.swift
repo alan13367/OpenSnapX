@@ -75,14 +75,13 @@ struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
         let totalHeight = first.image.height + zip(frames.dropFirst(), matches).reduce(0) { partial, item in
             partial + item.0.image.height - item.1.overlapRows
         }
-        guard let colorSpace = first.image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
+        guard let context = CGContext(
                 data: nil,
                 width: width,
                 height: totalHeight,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
-                space: colorSpace,
+                space: ImageCodec.bitmapColorSpace(for: first.image),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else { throw OpenSnapXError.captureFailed("Could not create the scrolling canvas.") }
 

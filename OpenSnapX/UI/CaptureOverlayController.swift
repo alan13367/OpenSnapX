@@ -34,14 +34,19 @@ enum CaptureOverlayGeometry {
 final class CaptureOverlayController {
     private var windows: [NSPanel] = []
     private var views: [CaptureOverlayView] = []
+    private var frozenBackgrounds: [FrozenScreenView] = []
     private var candidates: [WindowCandidate] = []
     private var activeMode: CaptureMode = .region
     private var continuation: CheckedContinuation<OverlaySelection, Error>?
     private var completed = false
 
+    /// - Parameter snapshot: when provided, each display's overlay shows its frozen
+    ///   frame instead of the live desktop and offers the magnifier loupe. The
+    ///   controller keeps no reference to it after the overlay closes.
     func select(
         mode: CaptureMode,
-        candidates: [WindowCandidate] = []
+        candidates: [WindowCandidate] = [],
+        snapshot: DesktopSnapshot? = nil
     ) async throws -> OverlaySelection {
         cancelExisting()
         completed = false
@@ -69,12 +74,14 @@ final class CaptureOverlayController {
                     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
                     panel.ignoresMouseEvents = false
                     panel.acceptsMouseMovedEvents = true
+                    let frozenFrame = snapshot?.frame(forDisplayID: displayID)
                     let view = CaptureOverlayView(
                         screen: screen,
                         displayID: displayID,
                         mode: mode,
                         candidates: candidates,
-                        desktopFrame: desktopFrame
+                        desktopFrame: desktopFrame,
+                        frozenImage: frozenFrame?.image
                     )
                     view.onComplete = { [weak self] result in self?.finish(result) }
                     view.onCancel = { [weak self] in self?.cancel() }
@@ -83,13 +90,30 @@ final class CaptureOverlayController {
                     view.onSelectionChanged = { [weak self] selection in
                         self?.updateRegionSelection(selection)
                     }
-                    panel.contentView = view
+                    view.onCursorMoved = { [weak self] in self?.updateLoupes() }
+                    let host = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
+                    host.autoresizesSubviews = true
+                    if let frozenFrame {
+                        let background = FrozenScreenView(
+                            image: frozenFrame.image,
+                            pixelScale: screen.backingScaleFactor,
+                            frame: host.bounds
+                        )
+                        background.autoresizingMask = [.width, .height]
+                        host.addSubview(background)
+                        frozenBackgrounds.append(background)
+                    }
+                    view.frame = host.bounds
+                    view.autoresizingMask = [.width, .height]
+                    host.addSubview(view)
+                    panel.contentView = host
                     views.append(view)
                     windows.append(panel)
                     panel.orderFrontRegardless()
                 }
                 NSApp.activate(ignoringOtherApps: true)
                 windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.makeKey()
+                updateLoupes()
                 if activeMode == .window {
                     updateHoveredWindow(WindowSelectionEngine.frontmostCandidate(
                         at: NSEvent.mouseLocation,
@@ -128,6 +152,11 @@ final class CaptureOverlayController {
         views.forEach { $0.showHoveredWindow(candidate) }
     }
 
+    private func updateLoupes() {
+        let point = NSEvent.mouseLocation
+        views.forEach { $0.updateLoupe(atScreenPoint: point) }
+    }
+
     private func updateRegionSelection(_ selection: CGRect) {
         guard activeMode != .window else { return }
         views.forEach { $0.showRegionSelection(selection) }
@@ -142,9 +171,13 @@ final class CaptureOverlayController {
     }
 
     private func closeWindows() {
-        windows.forEach { $0.orderOut(nil); $0.close() }
+        // Frozen frames are tens of MB per display: drop them with the overlay.
+        views.forEach { $0.releaseFrozenContent() }
+        frozenBackgrounds.forEach { $0.releaseImage() }
+        windows.forEach { $0.orderOut(nil); $0.contentView = nil; $0.close() }
         windows.removeAll()
         views.removeAll()
+        frozenBackgrounds.removeAll()
         candidates.removeAll()
     }
 }
@@ -160,6 +193,7 @@ private final class CaptureOverlayView: NSView {
     var onWindowHover: ((WindowCandidate?) -> Void)?
     var onModeToggle: (() -> Void)?
     var onSelectionChanged: ((CGRect) -> Void)?
+    var onCursorMoved: (() -> Void)?
 
     private let captureScreen: NSScreen
     private let displayID: UInt32
@@ -173,6 +207,9 @@ private final class CaptureOverlayView: NSView {
     private var didMove = false
     private var hoveredWindow: WindowCandidate?
     private var trackingArea: NSTrackingArea?
+    /// Pixel source for the loupe; nil when the screen is not frozen.
+    private var frozenImage: CGImage?
+    private let loupe = CaptureLoupeView()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -182,8 +219,10 @@ private final class CaptureOverlayView: NSView {
         displayID: UInt32,
         mode: CaptureMode,
         candidates: [WindowCandidate],
-        desktopFrame: CGRect
+        desktopFrame: CGRect,
+        frozenImage: CGImage? = nil
     ) {
+        self.frozenImage = frozenImage
         captureScreen = screen
         self.displayID = displayID
         self.mode = mode
@@ -191,6 +230,7 @@ private final class CaptureOverlayView: NSView {
         self.desktopFrame = desktopFrame
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
         wantsLayer = true
+        addSubview(loupe)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -219,7 +259,10 @@ private final class CaptureOverlayView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard mode == .window else { return }
+        guard mode == .window else {
+            onCursorMoved?()
+            return
+        }
         let hoveredWindow = candidate(at: event.locationInWindow)
         showHoveredWindow(hoveredWindow)
         onWindowHover?(hoveredWindow)
@@ -227,6 +270,12 @@ private final class CaptureOverlayView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        // The cursor may have moved onto another display's overlay; let the
+        // controller decide which loupe is visible.
+        onCursorMoved?()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -335,15 +384,20 @@ private final class CaptureOverlayView: NSView {
                selection,
                within: bounds
            ) {
-            let scale = NSScreen.screens
-                .filter { $0.frame.intersects(screenSelection) }
-                .map(\.backingScaleFactor)
-                .max() ?? captureScreen.backingScaleFactor
-            let dimensions = "\(Int((screenSelection.width * scale).rounded())) × \(Int((screenSelection.height * scale).rounded()))"
+            let dimensions = selectionDimensionsText
             let hintX = min(max(visibleSelection.midX, 80), bounds.maxX - 80)
             drawHint(dimensions, at: CGPoint(x: hintX, y: max(24, visibleSelection.minY - 24)))
             drawHint(dragAnchor != nil ? "Release to capture • Esc cancels" : "Arrow keys adjust • ↩ captures • Esc cancels", at: CGPoint(x: hintX, y: min(bounds.maxY - 24, visibleSelection.maxY + 30)))
         }
+    }
+
+    /// Selection size in physical pixels, at the highest scale among the displays it spans.
+    private var selectionDimensionsText: String {
+        let scale = NSScreen.screens
+            .filter { $0.frame.intersects(screenSelection) }
+            .map(\.backingScaleFactor)
+            .max() ?? captureScreen.backingScaleFactor
+        return "\(Int((screenSelection.width * scale).rounded())) × \(Int((screenSelection.height * scale).rounded()))"
     }
 
     private func drawWindowSelection() {
@@ -473,6 +527,43 @@ private final class CaptureOverlayView: NSView {
         guard mode != .window else { return }
         screenSelection = selection
         needsDisplay = true
+        updateLoupe(atScreenPoint: NSEvent.mouseLocation)
+    }
+
+    /// Positions and refreshes the magnifier for a cursor at `screenPoint` (global
+    /// AppKit coordinates). Hidden unless the screen is frozen, the cursor is on
+    /// this display and we are selecting an area (not snapping to a window).
+    func updateLoupe(atScreenPoint screenPoint: CGPoint) {
+        guard mode != .window,
+              let frozenImage,
+              let window,
+              NSMouseInRect(screenPoint, captureScreen.frame, false) else {
+            loupe.isHidden = true
+            return
+        }
+        let windowPoint = window.convertFromScreen(CGRect(origin: screenPoint, size: .zero)).origin
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else {
+            loupe.isHidden = true
+            return
+        }
+        let center = LoupeGeometry.centerPixel(
+            for: local,
+            viewSize: bounds.size,
+            imagePixelSize: CGSize(width: frozenImage.width, height: frozenImage.height)
+        )
+        var lines = ["\(Int(center.x)), \(Int(center.y)) px"]
+        if !screenSelection.isEmpty {
+            lines.append("Selection \(selectionDimensionsText)")
+        }
+        loupe.configure(image: frozenImage, centerPixel: center, captionLines: lines)
+        loupe.frame = LoupeGeometry.frame(near: local, size: LoupeGeometry.viewSize, in: bounds)
+        loupe.isHidden = false
+    }
+
+    func releaseFrozenContent() {
+        frozenImage = nil
+        loupe.releaseImage()
     }
 
     func setMode(_ mode: CaptureMode, hoveredWindow: WindowCandidate?) {
@@ -484,6 +575,7 @@ private final class CaptureOverlayView: NSView {
         if mode == .window {
             showHoveredWindow(hoveredWindow)
         }
+        updateLoupe(atScreenPoint: NSEvent.mouseLocation)
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
     }

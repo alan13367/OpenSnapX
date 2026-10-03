@@ -13,8 +13,8 @@ final class SmartRedactPreviewView: NSView {
 
     override var isFlipped: Bool { true }
 
-    init(image: CGImage, canvasSize: CGSize, existingAnnotations: [Annotation]) {
-        renderer = EditorCanvasRenderer(image: image)
+    init(image: CGImage, canvasSize: CGSize, existingAnnotations: [Annotation], displayScale: Double = 1) {
+        renderer = EditorCanvasRenderer(image: image, displayScale: displayScale)
         self.canvasSize = canvasSize
         self.existingAnnotations = existingAnnotations
         super.init(frame: .zero)
@@ -60,15 +60,7 @@ final class SmartRedactPreviewView: NSView {
         }
         renderer.draw(
             in: CGRect(origin: .zero, size: canvasSize),
-            annotations: existingAnnotations + proposed,
-            draft: nil,
-            selectedID: nil,
-            editingTextID: nil,
-            magnification: 1,
-            ocrResults: [],
-            isOCRSelectionActive: false,
-            selectedOCRIDs: [],
-            ocrSelectionRect: nil
+            state: EditorCanvasRenderState(annotations: existingAnnotations + proposed, magnification: scale)
         )
         for suggestion in suggestions {
             let selected = selectedIDs.contains(suggestion.id)
@@ -133,6 +125,7 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
         existingAnnotations: [Annotation],
         service: any SensitiveContentDetectionService,
         allowsAppleIntelligence: Bool = true,
+        displayScale: Double = 1,
         onApply: @escaping ([SensitiveContentSuggestion], RedactionEffect) -> Void
     ) {
         self.image = ImagePayload(image: image)
@@ -144,7 +137,8 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
         preview = SmartRedactPreviewView(
             image: image,
             canvasSize: canvasSize,
-            existingAnnotations: existingAnnotations
+            existingAnnotations: existingAnnotations,
+            displayScale: displayScale
         )
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 820, height: 620),

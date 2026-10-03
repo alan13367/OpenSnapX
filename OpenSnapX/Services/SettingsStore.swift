@@ -9,6 +9,7 @@ final class SettingsStore {
         static let completedOnboarding = "completedOnboarding"
         static let historyRetentionDays = "historyRetentionDays"
         static let includeCursor = "includeCursor"
+        static let freezeScreenWhileSelecting = "freezeScreenWhileSelecting"
         static let captureSoundEnabled = "captureSoundEnabled"
         static let launchAtLogin = "launchAtLogin"
         static let exportFormat = "exportFormat"
@@ -16,6 +17,7 @@ final class SettingsStore {
         static let mcpEnabled = "mcpEnabled"
         static let smartRedactAppleIntelligenceEnabled = "smartRedactAppleIntelligenceEnabled"
         static let postCaptureActionPrefix = "postCaptureAction."
+        static let editorToolStyles = "editorToolStyles"
     }
 
     private let defaults: UserDefaults
@@ -26,6 +28,7 @@ final class SettingsStore {
             Key.historyRetentionDays: 7,
             Key.includeCursor: false,
             Key.captureSoundEnabled: true,
+            Key.freezeScreenWhileSelecting: true,
             Key.launchAtLogin: false,
             Key.exportFormat: ExportFormat.png.rawValue,
             Key.jpegQuality: 0.9,
@@ -62,6 +65,13 @@ final class SettingsStore {
         set { defaults.set(newValue, forKey: Key.captureSoundEnabled) }
     }
 
+    /// Capture the screen before showing the area-selection overlay and select
+    /// against that frozen image (also enables the magnifier loupe).
+    var freezeScreenWhileSelecting: Bool {
+        get { defaults.bool(forKey: Key.freezeScreenWhileSelecting) }
+        set { defaults.set(newValue, forKey: Key.freezeScreenWhileSelecting) }
+    }
+
     var launchAtLogin: Bool {
         get { defaults.bool(forKey: Key.launchAtLogin) }
         set { defaults.set(newValue, forKey: Key.launchAtLogin) }
@@ -90,6 +100,22 @@ final class SettingsStore {
     var smartRedactAppleIntelligenceEnabled: Bool {
         get { defaults.bool(forKey: Key.smartRedactAppleIntelligenceEnabled) }
         set { defaults.set(newValue, forKey: Key.smartRedactAppleIntelligenceEnabled) }
+    }
+
+    /// Last-used annotation styles per editor tool, text style and recent fonts.
+    /// Unreadable or missing data falls back to the defaults.
+    var editorToolStyles: EditorToolStyles {
+        get {
+            guard let data = defaults.data(forKey: Key.editorToolStyles),
+                  let styles = try? JSONDecoder().decode(EditorToolStyles.self, from: data) else {
+                return EditorToolStyles()
+            }
+            return styles
+        }
+        set {
+            guard let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: Key.editorToolStyles)
+        }
     }
 
     func postCaptureAction(for mode: CaptureMode) -> PostCaptureAction {

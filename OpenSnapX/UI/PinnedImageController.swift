@@ -1,13 +1,57 @@
 import AppKit
 
+enum PinnedImageGeometry {
+    static let maximumSize = CGSize(width: 520, height: 420)
+
+    /// Size of the image in points: physical pixels divided by the capture's
+    /// display scale, so a Retina capture pins at the size it had on screen.
+    static func logicalSize(pixelSize: CGSize, displayScale: Double) -> CGSize {
+        let scale = displayScale.isFinite ? max(1, CGFloat(displayScale)) : 1
+        return CGSize(width: pixelSize.width / scale, height: pixelSize.height / scale)
+    }
+
+    /// Smallest panel that still fits the close button (24 pt + 8 pt inset)
+    /// and leaves room to grab and resize the panel.
+    static let minimumPanelSize = CGSize(width: 120, height: 80)
+
+    /// The image's logical size, shrunk (never enlarged) to fit the maximum
+    /// while keeping its aspect ratio.
+    static func fittedImageSize(pixelSize: CGSize, displayScale: Double) -> CGSize {
+        let logical = logicalSize(pixelSize: pixelSize, displayScale: displayScale)
+        guard logical.width > 0, logical.height > 0 else { return .zero }
+        let fit = min(1, maximumSize.width / logical.width, maximumSize.height / logical.height)
+        return CGSize(width: logical.width * fit, height: logical.height * fit)
+    }
+
+    /// Initial panel size: the fitted image size, padded up to
+    /// `minimumPanelSize` so tiny captures keep a usable close button.
+    static func initialPanelSize(pixelSize: CGSize, displayScale: Double) -> CGSize {
+        let image = fittedImageSize(pixelSize: pixelSize, displayScale: displayScale)
+        return CGSize(
+            width: max(minimumPanelSize.width, image.width),
+            height: max(minimumPanelSize.height, image.height)
+        )
+    }
+
+    /// True when the panel is larger than the image in either dimension, so the
+    /// image is shown centered at its own size instead of stretched.
+    static func isLetterboxed(pixelSize: CGSize, displayScale: Double) -> Bool {
+        let image = fittedImageSize(pixelSize: pixelSize, displayScale: displayScale)
+        return image.width < minimumPanelSize.width || image.height < minimumPanelSize.height
+    }
+}
+
 @MainActor
 final class PinnedImageController: NSObject, NSWindowDelegate {
     private var panels: [NSPanel] = []
 
-    func pin(_ image: CGImage) {
-        let aspect = CGFloat(image.width) / CGFloat(max(image.height, 1))
-        let width: CGFloat = min(520, CGFloat(image.width))
-        let height = min(420, width / aspect)
+    /// - Parameter displayScale: physical pixels per point of the capture
+    ///   (`manifest.displayScale`); sizes the panel in points rather than pixels.
+    func pin(_ image: CGImage, displayScale: Double = 1) {
+        let pixelSize = CGSize(width: image.width, height: image.height)
+        let size = PinnedImageGeometry.initialPanelSize(pixelSize: pixelSize, displayScale: displayScale)
+        let width = size.width
+        let height = size.height
         let panel = PinnedPanel(
             contentRect: CGRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.borderless, .resizable, .nonactivatingPanel],
@@ -20,10 +64,20 @@ final class PinnedImageController: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
-        panel.contentAspectRatio = CGSize(width: image.width, height: image.height)
-        panel.minSize = CGSize(width: 120, height: 80)
+        let isLetterboxed = PinnedImageGeometry.isLetterboxed(pixelSize: pixelSize, displayScale: displayScale)
+        // A letterboxed panel is padded around the image, so locking it to the
+        // image's aspect ratio would fight the minimum size.
+        if !isLetterboxed {
+            panel.contentAspectRatio = CGSize(width: image.width, height: image.height)
+        }
+        panel.contentMinSize = PinnedImageGeometry.minimumPanelSize
         panel.delegate = self
-        panel.contentView = PinnedContentView(image: image, panel: panel)
+        panel.contentView = PinnedContentView(
+            image: image,
+            displayScale: displayScale,
+            isLetterboxed: isLetterboxed,
+            panel: panel
+        )
         panel.center()
         panel.orderFrontRegardless()
         panels.append(panel)
@@ -45,15 +99,31 @@ private final class PinnedContentView: NSView {
     private let pinnedImage: NSImage
     private weak var panel: NSPanel?
 
-    init(image: CGImage, panel: NSPanel) {
-        pinnedImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    init(image: CGImage, displayScale: Double, isLetterboxed: Bool, panel: NSPanel) {
+        let logicalSize = PinnedImageGeometry.logicalSize(
+            pixelSize: CGSize(width: image.width, height: image.height),
+            displayScale: displayScale
+        )
+        // Logical size keeps all pixels (Retina-sharp) and makes Copy/Share
+        // carry the right point size.
+        pinnedImage = NSImage(cgImage: image, size: logicalSize)
         self.panel = panel
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.masksToBounds = true
+        if isLetterboxed {
+            let background = NSVisualEffectView()
+            background.material = .hudWindow
+            background.blendingMode = .behindWindow
+            background.state = .active
+            background.frame = bounds
+            background.autoresizingMask = [.width, .height]
+            addSubview(background)
+        }
         let imageView = NSImageView(image: pinnedImage)
-        imageView.imageScaling = .scaleProportionallyUpOrDown
+        // Tiny captures stay at their real size inside the padded panel.
+        imageView.imageScaling = isLetterboxed ? .scaleProportionallyDown : .scaleProportionallyUpOrDown
         imageView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(imageView)
         let close = NSButton(image: NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Close pinned image")!, target: self, action: #selector(closePinned))

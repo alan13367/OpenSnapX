@@ -1,24 +1,58 @@
 import AppKit
 
+/// How an annotation edit should appear in Undo.
+struct AnnotationChange: Equatable {
+    var actionName: String
+    /// Consecutive changes with the same key (slider drags, nudges) collapse
+    /// into one undo step.
+    var coalescingKey: String? = nil
+}
+
+/// Canvas keyboard requests the window-level editor handles.
+enum EditorCanvasRequest: Equatable {
+    case selectTool(EditorTool)
+    /// `[` / `]`: thinner/thicker or smaller/larger.
+    case adjustSize(Int)
+    /// `1`…`9`: pick a palette color.
+    case paletteColor(Int)
+    case showShortcuts
+    /// Finish inline editing or return to Select while keeping the annotation selected.
+    case escape
+    /// ⌘C with nothing selected copies the rendered image.
+    case copyImage
+}
+
 @MainActor
-final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, EditorTextFormattingTarget {
+final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTarget, NSMenuItemValidation {
+    static let annotationPasteboardType = NSPasteboard.PasteboardType("io.github.alan13367.OpenSnapX.annotations")
+
     var tool: EditorTool = .select {
         didSet {
             // Assigning a tool is an explicit mode change, even when Select is
             // clicked while already active. End inline editing so the text can
             // receive canvas drag events again.
             if textEditor != nil { commitTextEditing() }
-            hideTextToolbar()
-            if tool != .select { selectedID = nil }
+            if tool != .select { setSelection([]) }
+            hoveredID = nil
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
         }
     }
+    /// Style for new annotations, in canvas pixels.
     var style = AnnotationStyle()
-    var counterFontSize: Double = 24
+    /// Style new text starts with, in canvas pixels.
+    var textStyle = RichTextStyle()
+    /// Canvas pixels per point, used to show and accept sizes in points.
+    var styleScale: CGFloat = 1
+    /// Locked crop aspect ratio (width / height), or nil for freeform.
+    var cropAspect: CGFloat?
     var annotations: [Annotation] {
         didSet {
-            if let selectedID, !annotations.contains(where: { $0.id == selectedID }) {
-                self.selectedID = nil
+            let existing = Set(annotations.map(\.id))
+            if !selectedIDs.isSubset(of: existing) {
+                setSelection(selectedIDs.intersection(existing))
             }
+            if let hoveredID, !existing.contains(hoveredID) { self.hoveredID = nil }
             needsDisplay = true
         }
     }
@@ -32,113 +66,161 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         didSet {
             selectedOCRIDs.removeAll()
             ocrSelectionRect = nil
+            if isOCRSelectionActive { setSelection([]) }
             needsDisplay = true
+            onOverlayLayoutChanged?()
         }
     }
-    var onAnnotationsChanged: (([Annotation]) -> Void)?
-    var onSelectionChanged: ((Annotation?) -> Void)?
+    var onAnnotationsChanged: (([Annotation], AnnotationChange) -> Void)?
+    var onSelectionChanged: (([Annotation]) -> Void)?
+    /// Text formatting at the caret (sizes in points), or nil when no text is targeted.
+    var onTextFormattingChanged: ((RichTextStyle?) -> Void)?
+    /// The selection moved, an interaction started/ended, or editing began/ended.
+    var onOverlayLayoutChanged: (() -> Void)?
     var onOCRSelection: (([OCRResult]) -> Void)?
+    var onRequest: ((EditorCanvasRequest) -> Void)?
+
+    /// True while the pointer is drawing, moving or resizing.
+    private(set) var isInteracting = false
+    private(set) var selectedIDs = Set<UUID>()
 
     private let renderer: EditorCanvasRenderer
     private var draft: Annotation?
-    private var selectedID: UUID? {
-        didSet {
-            guard oldValue != selectedID else { return }
-            let selected = selectedID.flatMap { id in annotations.first { $0.id == id } }
-            if selected?.kind != .text { hideTextToolbar() }
-            onSelectionChanged?(selected)
-        }
+    private var interaction: Interaction = .none
+    private var hoveredID: UUID? {
+        didSet { if oldValue != hoveredID { needsDisplay = true } }
     }
-    private var dragStart: CGPoint?
-    private var originalFrame: CGRect?
-    private var originalPoints: [CanvasPoint] = []
-    private var originalFontSize: Double?
-    private var dragOperation: AnnotationDragOperation?
-    private var didModifySelection = false
+    private var marquee: CGRect?
     private var ocrDragStart: CGPoint?
     private var ocrSelectionRect: CGRect?
     private var selectedOCRIDs = Set<UUID>()
-    private var copiedAnnotation: Annotation?
-    private var counter = 1
+    private var copiedStyle: AnnotationStyle?
+    private var lastPasteChangeCount = -1
+    private var pasteOffsetSteps = 0
     private var textEditor: InlineTextView?
     private var editingTextID: UUID?
     private var textMinimumHeight: CGFloat = 0
     private var textEditingOriginalAnnotation: Annotation?
     private var isEditingNewText = false
-    private var textToolbarPopover: NSPopover?
-    private var textToolbarController: TextFormattingToolbarController?
+    private var textUndoManager: UndoManager?
+    /// The current Option-drag created copies (named "Duplicate" in Undo).
+    private var optionDragDuplicated = false
+
+    private enum Interaction {
+        case none
+        case drawing(start: CGPoint)
+        case transforming(
+            operation: AnnotationDragOperation,
+            start: CGPoint,
+            originals: [UUID: Annotation],
+            didChange: Bool,
+            selectOnlyOnClick: UUID?,
+            duplicatesOnDrag: Bool
+        )
+        case marquee(start: CGPoint, base: Set<UUID>)
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    init(image: CGImage, canvasSize: CGSize, annotations: [Annotation], ocrResults: [OCRResult]) {
-        renderer = EditorCanvasRenderer(image: image)
+    init(
+        image: CGImage,
+        canvasSize: CGSize,
+        annotations: [Annotation],
+        ocrResults: [OCRResult],
+        displayScale: Double = 1
+    ) {
+        renderer = EditorCanvasRenderer(image: image, displayScale: displayScale)
         self.annotations = annotations
         self.ocrResults = ocrResults
         super.init(frame: CGRect(origin: .zero, size: canvasSize))
-        counter = (annotations.compactMap(\.counter).max() ?? 0) + 1
         wantsLayer = true
-        // Annotations are drawn with AppKit paths that are safe to render off-main;
-        // the view itself stays @MainActor, this only permits concurrent drawRect.
+        // Annotations are drawn with Core Graphics paths that are safe to render
+        // off-main; the view itself stays @MainActor, this only permits concurrent drawRect.
         canDrawConcurrently = true
         setAccessibilityRole(.image)
         setAccessibilityLabel("Screenshot annotation canvas")
+        setAccessibilityHelp("Draw with the selected tool. Press V for Select, A for Arrow, R for Rectangle, T for Text.")
     }
 
     required init?(coder: NSCoder) { nil }
 
+    // MARK: Public state
+
+    var selectedAnnotations: [Annotation] {
+        annotations.filter { selectedIDs.contains($0.id) }
+    }
+
+    var isEditingText: Bool { textEditor != nil }
+
+    /// Union of the selection's frames (or the text being edited), in canvas
+    /// coordinates; nil when nothing is selected.
+    var selectionBounds: CGRect? {
+        let selected = selectedAnnotations
+        guard !selected.isEmpty else { return nil }
+        return selected
+            .map { AnnotationCanvasGeometry.selectionFrame(for: $0, overlayPadding: overlayMetric(5)) }
+            .reduce(CGRect.null) { $0.union($1) }
+    }
+
     func resize(to canvasSize: CGSize, annotations: [Annotation]) {
         discardTextEditingOverlay()
-        hideTextToolbar()
         draft = nil
-        dragStart = nil
-        originalFrame = nil
-        originalPoints = []
-        originalFontSize = nil
-        dragOperation = nil
-        copiedAnnotation = nil
+        interaction = .none
+        isInteracting = false
+        copiedStyle = nil
         self.annotations = annotations
         setFrameSize(canvasSize)
         setBoundsSize(canvasSize)
-        if let selectedID {
-            onSelectionChanged?(annotations.first { $0.id == selectedID })
-        }
-        counter = (annotations.compactMap(\.counter).max() ?? 0) + 1
+        onSelectionChanged?(selectedAnnotations)
         needsDisplay = true
     }
 
     func replaceEdits(annotations: [Annotation], ocrResults: [OCRResult], isOCRSelectionActive: Bool) {
         discardTextEditingOverlay()
-        hideTextToolbar()
         draft = nil
-        selectedID = nil
-        dragStart = nil
-        originalFrame = nil
-        originalPoints = []
-        originalFontSize = nil
-        dragOperation = nil
-        copiedAnnotation = nil
+        interaction = .none
+        isInteracting = false
+        setSelection([])
         self.annotations = annotations
         self.ocrResults = ocrResults
         self.isOCRSelectionActive = isOCRSelectionActive && !ocrResults.isEmpty
-        counter = (annotations.compactMap(\.counter).max() ?? 0) + 1
+    }
+
+    func setSelection(_ ids: Set<UUID>) {
+        guard ids != selectedIDs else { return }
+        selectedIDs = ids
+        needsDisplay = true
+        onSelectionChanged?(selectedAnnotations)
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        renderer.draw(
-            in: bounds,
+        let showsCropGuides: Bool
+        if case .transforming = interaction, selectedAnnotations.contains(where: { $0.kind == .crop }) {
+            showsCropGuides = true
+        } else {
+            showsCropGuides = draft?.kind == .crop
+        }
+        renderer.draw(in: bounds, state: EditorCanvasRenderState(
             annotations: annotations,
             draft: draft,
-            selectedID: selectedID,
+            selectedIDs: selectedIDs,
+            hoveredID: isInteracting ? nil : hoveredID,
             editingTextID: editingTextID,
-            magnification: enclosingScrollView?.magnification ?? 1,
+            marquee: marquee,
+            magnification: magnification,
             ocrResults: ocrResults,
             isOCRSelectionActive: isOCRSelectionActive,
             selectedOCRIDs: selectedOCRIDs,
-            ocrSelectionRect: ocrSelectionRect
-        )
+            ocrSelectionRect: ocrSelectionRect,
+            showsCropGuides: showsCropGuides
+        ))
     }
+
+    // MARK: Mouse
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -156,52 +238,93 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         }
 
         if textEditor != nil { commitTextEditing() }
-        if tool == .select,
-           event.clickCount >= 2,
-           let textAnnotation = AnnotationCanvasGeometry.annotation(at: point, in: annotations),
+        hoveredID = nil
+        let flags = event.modifierFlags
+        let tolerance = overlayMetric(5)
+
+        if event.clickCount >= 2, tool == .select || tool == .text,
+           let textAnnotation = AnnotationCanvasGeometry.annotation(at: point, in: annotations, tolerance: tolerance),
            textAnnotation.kind == .text {
-            selectedID = textAnnotation.id
+            setSelection([textAnnotation.id])
             beginTextEditing(annotationID: textAnnotation.id, selectAll: false)
-            needsDisplay = true
             return
         }
 
-        dragStart = point
-        didModifySelection = false
-        if tool == .select {
-            if let selectedID,
-               let selected = annotations.first(where: { $0.id == selectedID }),
-               let operation = AnnotationCanvasGeometry.dragOperation(
-                   for: selected,
-                   at: point,
-                   selectionPadding: overlayMetric(5),
-                   handleSize: overlayMetric(20)
-               ) {
-                dragOperation = operation
-            } else {
-                selectedID = AnnotationCanvasGeometry.annotation(at: point, in: annotations)?.id
-                dragOperation = selectedID == nil ? nil : .move
-            }
-            if let selectedID, let selected = annotations.first(where: { $0.id == selectedID }) {
-                originalFrame = AnnotationCanvasGeometry.geometryFrame(for: selected)
-                originalPoints = selected.points
-                originalFontSize = selected.style.fontSize
-                hideTextToolbar()
-            } else {
-                originalFrame = nil
-                originalPoints = []
-                originalFontSize = nil
-                hideTextToolbar()
-            }
-        } else if let kind = tool.annotationKind {
-            hideTextToolbar()
-            draft = Annotation(kind: kind, frame: CanvasRect(CGRect(origin: point, size: .zero)), points: [CanvasPoint(point)], style: style)
-            if kind == .counter {
-                draft?.counter = counter
-                draft?.style.fontSize = counterFontSize
-            }
-            if kind == .text { draft?.text = "" }
+        // Handles of a single selection work with any tool, so a shape can be
+        // adjusted right after it is drawn without switching to Select.
+        if selectedIDs.count == 1,
+           let selected = selectedAnnotations.first,
+           let operation = AnnotationCanvasGeometry.dragOperation(
+               for: selected,
+               at: point,
+               selectionPadding: overlayMetric(5),
+               handleSize: overlayMetric(20)
+           ),
+           operation != .move || (tool == .select && !flags.contains(.shift) && !flags.contains(.option)) {
+            beginTransform(operation, at: point, ids: [selected.id], selectOnlyOnClick: nil, duplicatesOnDrag: false)
+            return
         }
+
+        if tool == .select {
+            guard let hit = AnnotationCanvasGeometry.annotation(
+                at: point,
+                in: annotations,
+                tolerance: tolerance,
+                selectedIDs: selectedIDs
+            ) else {
+                let base = flags.contains(.shift) ? selectedIDs : []
+                if !flags.contains(.shift) { setSelection([]) }
+                interaction = .marquee(start: point, base: base)
+                marquee = CGRect(origin: point, size: .zero)
+                return
+            }
+            var selectOnlyOnClick: UUID?
+            if flags.contains(.shift) {
+                if selectedIDs.contains(hit.id) {
+                    setSelection(selectedIDs.subtracting([hit.id]))
+                    return
+                }
+                setSelection(selectedIDs.union([hit.id]))
+            } else if !selectedIDs.contains(hit.id) {
+                setSelection([hit.id])
+            } else if selectedIDs.count > 1 {
+                // Clicking (not dragging) one member of a group selects just it.
+                selectOnlyOnClick = hit.id
+            }
+            beginTransform(
+                .move,
+                at: point,
+                ids: selectedIDs,
+                selectOnlyOnClick: selectOnlyOnClick,
+                duplicatesOnDrag: flags.contains(.option)
+            )
+            return
+        }
+
+        if tool == .text,
+           let textAnnotation = AnnotationCanvasGeometry.annotation(at: point, in: annotations, tolerance: tolerance),
+           textAnnotation.kind == .text {
+            setSelection([textAnnotation.id])
+            beginTextEditing(annotationID: textAnnotation.id, selectAll: false)
+            return
+        }
+
+        guard let kind = tool.annotationKind else { return }
+        setSelection([])
+        var newDraft = Annotation(
+            kind: kind,
+            frame: CanvasRect(CGRect(origin: point, size: .zero)),
+            points: [CanvasPoint(point)],
+            style: style
+        )
+        switch kind {
+        case .counter: newDraft.counter = AnnotationArrangement.nextCounterNumber(in: annotations)
+        case .text: newDraft.text = ""
+        default: break
+        }
+        draft = newDraft
+        interaction = .drawing(start: point)
+        beginInteraction()
         needsDisplay = true
     }
 
@@ -214,60 +337,35 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
             needsDisplay = true
             return
         }
-
-        guard let start = dragStart else { return }
-        if tool == .select,
-           let id = selectedID,
-           let index = annotations.firstIndex(where: { $0.id == id }),
-           let originalFrame,
-           let dragOperation {
-            switch dragOperation {
-            case .move:
-                let delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
-                annotations[index].frame = CanvasRect(originalFrame.offsetBy(dx: delta.x, dy: delta.y))
-                annotations[index].points = AnnotationCanvasGeometry.movedPoints(originalPoints, by: delta)
-            case .resizeTopLeft, .resizeTopRight, .resizeBottomLeft, .resizeBottomRight,
-                 .resizeTop, .resizeBottom, .resizeLeft, .resizeRight:
-                let delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
-                let newFrame = AnnotationCanvasGeometry.resizedFrame(originalFrame, for: dragOperation, by: delta)
-                annotations[index].frame = CanvasRect(newFrame)
-                annotations[index].points = AnnotationCanvasGeometry.resizedPoints(
-                    originalPoints,
-                    from: originalFrame,
-                    to: newFrame
-                )
-                if annotations[index].kind == .counter, let originalFontSize {
-                    annotations[index].style.fontSize = AnnotationCanvasGeometry.resizedFontSize(
-                        originalFontSize,
-                        from: originalFrame,
-                        to: newFrame
-                    )
-                }
-            case .startPoint, .endPoint:
-                var points = originalPoints
-                guard !points.isEmpty else { break }
-                let pointIndex = if case .startPoint = dragOperation {
-                    points.startIndex
-                } else {
-                    points.index(before: points.endIndex)
-                }
-                points[pointIndex] = CanvasPoint(point)
-                annotations[index].points = points
-                annotations[index].frame = CanvasRect(AnnotationCanvasGeometry.frame(containing: points, fallback: originalFrame))
-            }
-            didModifySelection = true
-        } else if var draft {
-            if draft.kind == .pen || draft.kind == .highlighter {
-                draft.points.append(CanvasPoint(point))
-                draft.frame = CanvasRect(AnnotationCanvasGeometry.frame(
-                    containing: draft.points,
-                    fallback: draft.frame.cgRect
-                ))
-            } else {
-                draft.frame = CanvasRect(AnnotationCanvasGeometry.rect(from: start, to: point))
-                draft.points = [CanvasPoint(start), CanvasPoint(point)]
-            }
+        let flags = event.modifierFlags
+        switch interaction {
+        case .none:
+            return
+        case let .drawing(start):
+            guard var draft else { return }
+            updateDraft(&draft, from: start, to: point, flags: flags)
             self.draft = draft
+        case let .transforming(operation, start, originals, _, selectOnlyOnClick, duplicatesOnDrag):
+            var originals = originals
+            if duplicatesOnDrag {
+                originals = duplicateForOptionDrag(originals)
+            }
+            applyTransform(operation, from: start, to: point, originals: originals, flags: flags)
+            interaction = .transforming(
+                operation: operation,
+                start: start,
+                originals: originals,
+                didChange: true,
+                selectOnlyOnClick: selectOnlyOnClick,
+                duplicatesOnDrag: false
+            )
+            if !isInteracting { beginInteraction() }
+        case let .marquee(start, base):
+            let rect = AnnotationCanvasGeometry.rect(from: start, to: point)
+            marquee = rect
+            let touched = AnnotationCanvasGeometry.annotations(intersecting: rect, in: annotations).map(\.id)
+            // Update the highlight live; listeners hear about it on mouse-up.
+            selectedIDs = base.union(touched)
         }
         needsDisplay = true
     }
@@ -289,108 +387,629 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
             return
         }
 
-        defer {
-            dragStart = nil
-            originalFrame = nil
-            originalPoints = []
-            originalFontSize = nil
-            dragOperation = nil
-            didModifySelection = false
-        }
-        if tool == .select {
-            if didModifySelection {
-                onAnnotationsChanged?(annotations)
-                if let selectedID {
-                    onSelectionChanged?(annotations.first { $0.id == selectedID })
-                }
+        let finished = interaction
+        interaction = .none
+        switch finished {
+        case .none:
+            break
+        case .drawing:
+            finishDraft()
+        case let .transforming(operation, _, _, didChange, selectOnlyOnClick, _):
+            if didChange {
+                let name = optionDragDuplicated ? "Duplicate" : (operation == .move ? "Move" : "Resize")
+                onAnnotationsChanged?(annotations, AnnotationChange(actionName: name))
+                onSelectionChanged?(selectedAnnotations)
+            } else if let selectOnlyOnClick {
+                setSelection([selectOnlyOnClick])
             }
-            if let selectedID,
-               annotations.first(where: { $0.id == selectedID })?.kind == .text {
-                showTextToolbar(for: selectedID)
-            }
-            return
+        case .marquee:
+            marquee = nil
+            let ids = selectedIDs
+            selectedIDs = []
+            setSelection(ids)
         }
+        optionDragDuplicated = false
+        endInteraction()
+        needsDisplay = true
+    }
+
+    private func beginInteraction() {
+        isInteracting = true
+        onOverlayLayoutChanged?()
+    }
+
+    private func endInteraction() {
+        guard isInteracting else { return }
+        isInteracting = false
+        onOverlayLayoutChanged?()
+    }
+
+    private func beginTransform(
+        _ operation: AnnotationDragOperation,
+        at point: CGPoint,
+        ids: Set<UUID>,
+        selectOnlyOnClick: UUID?,
+        duplicatesOnDrag: Bool
+    ) {
+        let originals = Dictionary(uniqueKeysWithValues: annotations.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+        interaction = .transforming(
+            operation: operation,
+            start: point,
+            originals: originals,
+            didChange: false,
+            selectOnlyOnClick: selectOnlyOnClick,
+            duplicatesOnDrag: duplicatesOnDrag
+        )
+        needsDisplay = true
+    }
+
+    /// Option-drag: leave the originals where they are and move fresh copies.
+    private func duplicateForOptionDrag(_ originals: [UUID: Annotation]) -> [UUID: Annotation] {
+        var copies: [UUID: Annotation] = [:]
+        for annotation in annotations where originals[annotation.id] != nil {
+            var copy = originals[annotation.id] ?? annotation
+            copy.id = UUID()
+            copies[copy.id] = copy
+            annotations.append(copy)
+        }
+        selectedIDs = Set(copies.keys)
+        optionDragDuplicated = true
+        onSelectionChanged?(selectedAnnotations)
+        return copies
+    }
+
+    private func updateDraft(_ draft: inout Annotation, from start: CGPoint, to point: CGPoint, flags: NSEvent.ModifierFlags) {
+        let shift = flags.contains(.shift)
+        switch draft.kind {
+        case .pen, .highlighter:
+            if shift {
+                // Shift draws a straight stroke from where the drag began.
+                draft.points = [CanvasPoint(start), CanvasPoint(AnnotationCanvasGeometry.snapped45(point, from: start))]
+            } else {
+                draft.points.append(CanvasPoint(point))
+            }
+            draft.frame = CanvasRect(AnnotationCanvasGeometry.frame(containing: draft.points, fallback: draft.frame.cgRect))
+        case .arrow, .line:
+            let end = shift ? AnnotationCanvasGeometry.snapped45(point, from: start) : point
+            draft.points = [CanvasPoint(start), CanvasPoint(end)]
+            draft.frame = CanvasRect(AnnotationCanvasGeometry.rect(from: start, to: end))
+        default:
+            let aspect = draft.kind == .crop ? cropAspect : nil
+            var rect = AnnotationCanvasGeometry.constrainedRect(
+                from: start,
+                to: point,
+                square: shift || draft.kind == .counter,
+                fromCenter: flags.contains(.option),
+                aspect: aspect
+            )
+            if draft.kind == .crop {
+                // A ratio-locked crop shrinks toward where the drag began
+                // instead of being cut by the canvas edge.
+                rect = aspect != nil || shift
+                    ? AnnotationCanvasGeometry.scaledToFit(rect, about: start, in: bounds)
+                    : rect.intersection(bounds)
+            }
+            if rect.isNull { rect = CGRect(origin: start, size: .zero) }
+            draft.frame = CanvasRect(rect)
+            draft.points = [CanvasPoint(start), CanvasPoint(point)]
+        }
+    }
+
+    private func applyTransform(
+        _ operation: AnnotationDragOperation,
+        from start: CGPoint,
+        to point: CGPoint,
+        originals: [UUID: Annotation],
+        flags: NSEvent.ModifierFlags
+    ) {
+        let shift = flags.contains(.shift)
+        var delta = CGPoint(x: point.x - start.x, y: point.y - start.y)
+        switch operation {
+        case .move:
+            if shift { delta = AnnotationCanvasGeometry.axisLocked(delta) }
+            for index in annotations.indices {
+                guard let original = originals[annotations[index].id] else { continue }
+                var moved = AnnotationCanvasGeometry.translated(original, by: delta)
+                if moved.kind == .crop { moved = clampedCrop(moved, keepingSize: true) }
+                annotations[index] = moved
+            }
+        case .startPoint, .endPoint:
+            guard let (id, original) = originals.first,
+                  let index = annotations.firstIndex(where: { $0.id == id }) else { return }
+            var points = original.points
+            guard !points.isEmpty else { return }
+            let isStart = operation == .startPoint
+            let moving = isStart ? points.startIndex : points.index(before: points.endIndex)
+            let anchor = (isStart ? points.last : points.first)?.cgPoint ?? point
+            points[moving] = CanvasPoint(shift ? AnnotationCanvasGeometry.snapped45(point, from: anchor) : point)
+            annotations[index].points = points
+            annotations[index].frame = CanvasRect(AnnotationCanvasGeometry.frame(containing: points, fallback: original.frame.cgRect))
+        default:
+            guard let (id, original) = originals.first,
+                  let index = annotations.firstIndex(where: { $0.id == id }) else { return }
+            annotations[index] = resized(original, operation: operation, delta: delta, keepAspect: shift)
+        }
+    }
+
+    private func resized(_ original: Annotation, operation: AnnotationDragOperation, delta: CGPoint, keepAspect: Bool) -> Annotation {
+        let originalFrame = AnnotationCanvasGeometry.geometryFrame(for: original)
+        let isCorner = [.resizeTopLeft, .resizeTopRight, .resizeBottomLeft, .resizeBottomRight].contains(operation)
+        var result = original
+        switch original.kind {
+        case .text:
+            if isCorner {
+                // Corners scale the text; sides rewrap it.
+                let frame = AnnotationCanvasGeometry.aspectResizedFrame(originalFrame, for: operation, by: delta)
+                result = AnnotationCanvasGeometry.scaledText(original, from: originalFrame, to: frame)
+                result.frame = CanvasRect(fittedTextFrame(for: result))
+            } else {
+                let frame = AnnotationCanvasGeometry.resizedFrame(originalFrame, for: operation, by: delta, minimumSize: overlayMetric(24))
+                result.frame = CanvasRect(frame)
+                result.textSizing = .fixedWidth
+                result.frame = CanvasRect(fittedTextFrame(for: result))
+            }
+            return result
+        case .counter:
+            let frame = AnnotationCanvasGeometry.aspectResizedFrame(originalFrame, for: operation, by: delta, aspect: 1)
+            result.frame = CanvasRect(frame)
+            result.style.fontSize = AnnotationCanvasGeometry.resizedFontSize(original.style.fontSize, from: originalFrame, to: frame)
+            return result
+        case .crop:
+            if cropAspect != nil || (keepAspect && isCorner) {
+                let frame = AnnotationCanvasGeometry.aspectResizedFrame(originalFrame, for: operation, by: delta, aspect: cropAspect)
+                let anchor = AnnotationCanvasGeometry.resizeAnchor(for: operation, in: originalFrame)
+                result.frame = CanvasRect(AnnotationCanvasGeometry.scaledToFit(frame, about: anchor, in: bounds))
+                return result
+            }
+            result.frame = CanvasRect(AnnotationCanvasGeometry.resizedFrame(originalFrame, for: operation, by: delta))
+            return clampedCrop(result, keepingSize: false)
+        default:
+            let frame = keepAspect && isCorner
+                ? AnnotationCanvasGeometry.aspectResizedFrame(originalFrame, for: operation, by: delta)
+                : AnnotationCanvasGeometry.resizedFrame(originalFrame, for: operation, by: delta)
+            result.frame = CanvasRect(frame)
+            result.points = AnnotationCanvasGeometry.resizedPoints(original.points, from: originalFrame, to: frame)
+            return result
+        }
+    }
+
+    private func clampedCrop(_ crop: Annotation, keepingSize: Bool) -> Annotation {
+        var result = crop
+        var frame = crop.frame.cgRect.standardized
+        if keepingSize {
+            frame.origin.x = min(max(bounds.minX, frame.minX), max(bounds.minX, bounds.maxX - frame.width))
+            frame.origin.y = min(max(bounds.minY, frame.minY), max(bounds.minY, bounds.maxY - frame.height))
+        } else {
+            frame = frame.intersection(bounds)
+        }
+        if !frame.isNull { result.frame = CanvasRect(frame) }
+        return result
+    }
+
+    private func finishDraft() {
         guard var draft else { return }
         self.draft = nil
-        if draft.kind == .text {
-            var frame = draft.frame.cgRect
-            if frame.width < 4 && frame.height < 4 {
-                frame = CGRect(x: frame.minX, y: frame.minY, width: 240, height: max(38, style.fontSize * 1.45))
-            } else {
-                frame.size.width = max(80, frame.width)
-                frame.size.height = max(style.fontSize * 1.45, frame.height)
-            }
-            frame.size.width = min(frame.width, bounds.maxX - frame.minX)
-            frame.size.height = min(frame.height, bounds.maxY - frame.minY)
-            draft.frame = CanvasRect(frame)
-            draft.richText = RichTextDocument(string: "", runs: [])
-            annotations.append(draft)
-            selectedID = draft.id
-            beginTextEditing(annotationID: draft.id, selectAll: false, isNew: true)
+        let frame = draft.frame.cgRect
+        let isClick = max(frame.width, frame.height) < overlayMetric(4)
+        switch draft.kind {
+        case .text:
+            commitNewText(draft, isClick: isClick)
             return
-        }
-        if draft.frame.cgRect.width < 2 && draft.frame.cgRect.height < 2 {
-            if draft.kind == .counter {
-                draft.frame = CanvasRect(AnnotationCanvasGeometry.defaultCounterFrame(centeredAt: draft.frame.cgRect.origin, annotation: draft))
-            } else {
-                draft.frame = CanvasRect(CGRect(x: draft.frame.x - 16, y: draft.frame.y - 16, width: 32, height: 32))
+        case .counter:
+            if isClick {
+                draft.frame = CanvasRect(AnnotationCanvasGeometry.defaultCounterFrame(centeredAt: frame.origin, annotation: draft))
             }
-        }
-        if draft.kind == .counter {
             draft.frame = CanvasRect(AnnotationCanvasGeometry.counterFrameEnsuringTextFits(draft))
-            counter += 1
+        case .pen, .highlighter:
+            break
+        default:
+            // A click without a drag does not leave a stray tiny shape behind.
+            guard !isClick else { return }
+        }
+        if draft.kind == .crop {
+            annotations.removeAll { $0.kind == .crop }
         }
         annotations.append(draft)
-        selectedID = draft.id
-        onAnnotationsChanged?(annotations)
+        setSelection([draft.id])
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Add \(Self.displayName(for: draft.kind))"))
     }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 51 || event.keyCode == 117 {
-            guard let selectedID else { return }
-            annotations.removeAll { $0.id == selectedID }
-            self.selectedID = nil
-            hideTextToolbar()
-            onAnnotationsChanged?(annotations)
-        } else if [123, 124, 125, 126].contains(event.keyCode),
-                  let selectedID,
-                  let index = annotations.firstIndex(where: { $0.id == selectedID }) {
-            let amount: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-            let delta: CGPoint
-            switch event.keyCode {
-            case 123: delta = CGPoint(x: -amount, y: 0)
-            case 124: delta = CGPoint(x: amount, y: 0)
-            case 125: delta = CGPoint(x: 0, y: amount)
-            default: delta = CGPoint(x: 0, y: -amount)
-            }
-            annotations[index] = AnnotationCanvasGeometry.translated(annotations[index], by: delta)
-            onAnnotationsChanged?(annotations)
-            if annotations[index].kind == .text { showTextToolbar(for: selectedID) }
-        } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "c",
-                  let selectedID, let selected = annotations.first(where: { $0.id == selectedID }) {
-            copiedAnnotation = selected
-        } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "v", let copiedAnnotation {
-            var copy = AnnotationCanvasGeometry.translatedClamped(copiedAnnotation, by: CGPoint(x: 12, y: 12), in: bounds)
-            copy.id = UUID()
-            annotations.append(copy)
-            selectedID = copy.id
-            onAnnotationsChanged?(annotations)
-        } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "d",
-                  let selectedID, let selected = annotations.first(where: { $0.id == selectedID }) {
-            var copy = AnnotationCanvasGeometry.translatedClamped(selected, by: CGPoint(x: 12, y: 12), in: bounds)
-            copy.id = UUID()
-            annotations.append(copy)
-            self.selectedID = copy.id
-            onAnnotationsChanged?(annotations)
+    private func commitNewText(_ draft: Annotation, isClick: Bool) {
+        var text = draft
+        let lineHeight = CGFloat(textStyle.fontSize) * 1.3 + 4
+        var frame = draft.frame.cgRect
+        if isClick {
+            // Click-to-type grows with the text instead of wrapping.
+            text.textSizing = .autoWidth
+            frame = CGRect(x: frame.minX, y: frame.minY, width: max(overlayMetric(12), 8), height: lineHeight)
         } else {
-            super.keyDown(with: event)
+            text.textSizing = .fixedWidth
+            frame.size.width = max(overlayMetric(40), frame.width)
+            frame.size.height = max(lineHeight, frame.height)
+        }
+        frame.size.width = min(frame.width, max(8, bounds.maxX - frame.minX))
+        frame.size.height = min(frame.height, max(8, bounds.maxY - frame.minY))
+        text.frame = CanvasRect(frame)
+        text.richText = RichTextDocument(string: "", runs: [])
+        text.style.fontSize = textStyle.fontSize
+        text.style.strokeColor = textStyle.foregroundColor
+        annotations.append(text)
+        setSelection([text.id])
+        beginTextEditing(annotationID: text.id, selectAll: false, isNew: true)
+    }
+
+    static func displayName(for kind: AnnotationKind) -> String {
+        switch kind {
+        case .arrow: "Arrow"
+        case .line: "Line"
+        case .rectangle: "Rectangle"
+        case .ellipse: "Ellipse"
+        case .text: "Text"
+        case .pen: "Drawing"
+        case .highlighter: "Highlight"
+        case .counter: "Step Number"
+        case .blur: "Blur"
+        case .pixelate: "Pixelate"
+        case .redact: "Redaction"
+        case .crop: "Crop"
         }
     }
 
+    // MARK: Context menu
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !isOCRSelectionActive else { return nil }
+        if textEditor != nil { commitTextEditing() }
+        let point = AnnotationCanvasGeometry.clamped(convert(event.locationInWindow, from: nil), to: bounds)
+        if let hit = AnnotationCanvasGeometry.annotation(
+            at: point,
+            in: annotations,
+            tolerance: overlayMetric(5),
+            selectedIDs: selectedIDs
+        ), !selectedIDs.contains(hit.id) {
+            setSelection([hit.id])
+        }
+        let menu = NSMenu(title: "Annotation")
+        let hasSelection = !selectedIDs.isEmpty
+        if hasSelection {
+            if selectedIDs.count == 1, selectedAnnotations.first?.kind == .text {
+                menu.addItem(menuItem("Edit Text", action: #selector(editSelectedText(_:))))
+                menu.addItem(.separator())
+            }
+            menu.addItem(menuItem("Cut", action: #selector(cut(_:))))
+            menu.addItem(menuItem("Copy", action: #selector(copy(_:))))
+        }
+        menu.addItem(menuItem("Paste", action: #selector(paste(_:))))
+        if hasSelection {
+            menu.addItem(menuItem("Duplicate", action: #selector(duplicate(_:))))
+            menu.addItem(menuItem("Delete", action: #selector(delete(_:))))
+            menu.addItem(.separator())
+            menu.addItem(menuItem("Copy Style", action: #selector(copyStyle(_:))))
+            menu.addItem(menuItem("Paste Style", action: #selector(pasteStyle(_:))))
+            menu.addItem(.separator())
+            menu.addItem(menuItem("Bring to Front", action: #selector(bringToFront(_:))))
+            menu.addItem(menuItem("Bring Forward", action: #selector(bringForward(_:))))
+            menu.addItem(menuItem("Send Backward", action: #selector(sendBackward(_:))))
+            menu.addItem(menuItem("Send to Back", action: #selector(sendToBack(_:))))
+            if selectedAnnotations.contains(where: { $0.kind == .counter }) {
+                menu.addItem(.separator())
+                menu.addItem(menuItem("Renumber Steps", action: #selector(renumberSteps(_:))))
+            }
+        } else {
+            menu.addItem(menuItem("Select All", action: #selector(selectAll(_:))))
+        }
+        return menu
+    }
+
+    private func menuItem(_ title: String, action: Selector) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        return item
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let hasSelection = !selectedIDs.isEmpty
+        switch menuItem.action {
+        case #selector(cut(_:)), #selector(delete(_:)), #selector(duplicate(_:)), #selector(copyStyle(_:)),
+             #selector(bringToFront(_:)), #selector(bringForward(_:)), #selector(sendBackward(_:)), #selector(sendToBack(_:)):
+            return hasSelection && !isEditingText
+        case #selector(paste(_:)):
+            return NSPasteboard.general.availableType(from: [Self.annotationPasteboardType]) != nil
+        case #selector(pasteStyle(_:)):
+            return hasSelection && copiedStyle != nil
+        case #selector(selectAll(_:)):
+            return !annotations.isEmpty
+        case #selector(renumberSteps(_:)):
+            return annotations.contains { $0.kind == .counter }
+        default:
+            return true
+        }
+    }
+
+    // MARK: Edit commands
+
+    @objc func copy(_ sender: Any?) {
+        let selected = selectedAnnotations
+        guard !selected.isEmpty else {
+            onRequest?(.copyImage)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(selected) else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setData(data, forType: Self.annotationPasteboardType)
+        lastPasteChangeCount = pasteboard.changeCount
+        pasteOffsetSteps = 0
+    }
+
+    @objc func cut(_ sender: Any?) {
+        guard !selectedIDs.isEmpty else { return }
+        copy(sender)
+        removeSelection(actionName: "Cut")
+    }
+
+    @objc func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        guard let data = pasteboard.data(forType: Self.annotationPasteboardType),
+              let copied = try? JSONDecoder().decode([Annotation].self, from: data),
+              !copied.isEmpty else { return }
+        if pasteboard.changeCount != lastPasteChangeCount {
+            lastPasteChangeCount = pasteboard.changeCount
+            pasteOffsetSteps = 0
+        }
+        pasteOffsetSteps += 1
+        let offset = overlayMetric(12) * CGFloat(pasteOffsetSteps)
+        insertCopies(of: copied, offset: offset, actionName: "Paste")
+    }
+
+    @objc func duplicate(_ sender: Any?) {
+        let selected = selectedAnnotations
+        guard !selected.isEmpty else { return }
+        insertCopies(of: selected, offset: overlayMetric(12), actionName: "Duplicate")
+    }
+
+    @objc func delete(_ sender: Any?) {
+        removeSelection(actionName: "Delete")
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard !annotations.isEmpty else { return }
+        if tool != .select { onRequest?(.selectTool(.select)) }
+        setSelection(Set(annotations.map(\.id)))
+    }
+
+    @objc func copyStyle(_ sender: Any?) {
+        guard let first = selectedAnnotations.first else { return }
+        var copied = first.style
+        if first.kind == .text {
+            copied.strokeColor = AnnotationPainter.primaryTextColor(of: first)
+        }
+        copiedStyle = copied
+    }
+
+    @objc func pasteStyle(_ sender: Any?) {
+        guard let copiedStyle else { return }
+        applyStyleEdit(.paste(copiedStyle))
+    }
+
+    @objc func bringToFront(_ sender: Any?) { arrange(.front, actionName: "Bring to Front") }
+    @objc func bringForward(_ sender: Any?) { arrange(.forward, actionName: "Bring Forward") }
+    @objc func sendBackward(_ sender: Any?) { arrange(.backward, actionName: "Send Backward") }
+    @objc func sendToBack(_ sender: Any?) { arrange(.back, actionName: "Send to Back") }
+
+    @objc func renumberSteps(_ sender: Any?) {
+        let renumbered = AnnotationArrangement.renumberedCounters(annotations).map { annotation in
+            guard annotation.kind == .counter else { return annotation }
+            var fitted = annotation
+            fitted.frame = CanvasRect(AnnotationCanvasGeometry.counterFrameEnsuringTextFits(annotation))
+            return fitted
+        }
+        guard renumbered != annotations else { return }
+        annotations = renumbered
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Renumber Steps"))
+        onSelectionChanged?(selectedAnnotations)
+    }
+
+    @objc private func editSelectedText(_ sender: Any?) {
+        guard selectedIDs.count == 1, let text = selectedAnnotations.first, text.kind == .text else { return }
+        beginTextEditing(annotationID: text.id, selectAll: false)
+    }
+
+    func arrange(_ move: AnnotationArrangement.LayerMove, actionName: String) {
+        let arranged = AnnotationArrangement.move(selectedIDs, move, in: annotations)
+        guard arranged != annotations else { return }
+        annotations = arranged
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: actionName))
+    }
+
+    private func insertCopies(of source: [Annotation], offset: CGFloat, actionName: String) {
+        if textEditor != nil { commitTextEditing() }
+        var copies: [Annotation] = []
+        for annotation in source {
+            var copy = AnnotationCanvasGeometry.translatedClamped(annotation, by: CGPoint(x: offset, y: offset), in: bounds)
+            copy.id = UUID()
+            copies.append(copy)
+        }
+        if copies.contains(where: { $0.kind == .crop }) {
+            // Only one crop can exist; the pasted one replaces it.
+            annotations.removeAll { $0.kind == .crop }
+            copies = copies.filter { $0.kind != .crop } + copies.filter { $0.kind == .crop }.suffix(1)
+        }
+        if tool != .select { onRequest?(.selectTool(.select)) }
+        annotations.append(contentsOf: copies)
+        setSelection(Set(copies.map(\.id)))
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: actionName))
+    }
+
+    private func removeSelection(actionName: String) {
+        guard !selectedIDs.isEmpty else { return }
+        let ids = selectedIDs
+        annotations.removeAll { ids.contains($0.id) }
+        setSelection([])
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: actionName))
+    }
+
+    // MARK: Keyboard
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let characters = event.charactersIgnoringModifiers ?? ""
+        switch event.keyCode {
+        case 51, 117:
+            removeSelection(actionName: "Delete")
+            return
+        case 123, 124, 125, 126:
+            if !selectedIDs.isEmpty, !flags.contains(.command) {
+                nudgeSelection(keyCode: event.keyCode, large: flags.contains(.shift))
+                return
+            }
+        case 53:
+            handleEscape()
+            return
+        case 36, 76:
+            if selectedIDs.count == 1, let text = selectedAnnotations.first, text.kind == .text {
+                beginTextEditing(annotationID: text.id, selectAll: false)
+                return
+            }
+        default:
+            break
+        }
+
+        if flags.contains(.command) {
+            if flags.contains(.option), characters == "c" { copyStyle(nil); return }
+            if flags.contains(.option), characters == "v" { pasteStyle(nil); return }
+            if characters == "]" { flags.contains(.option) ? bringToFront(nil) : bringForward(nil); return }
+            if characters == "[" { flags.contains(.option) ? sendToBack(nil) : sendBackward(nil); return }
+            super.keyDown(with: event)
+            return
+        }
+        guard flags.subtracting([.shift, .numericPad, .function, .capsLock]).isEmpty,
+              let request = Self.request(forKey: characters, shift: flags.contains(.shift)) else {
+            super.keyDown(with: event)
+            return
+        }
+        onRequest?(request)
+    }
+
+    private func handleEscape() {
+        let wasEditingText = textEditor != nil
+        if wasEditingText { commitTextEditing() }
+        if tool != .select || wasEditingText || selectedIDs.isEmpty {
+            onRequest?(.escape)
+        } else {
+            setSelection([])
+        }
+    }
+
+    /// Single-key shortcuts (no ⌘/⌥/⌃).
+    static func request(forKey characters: String, shift: Bool) -> EditorCanvasRequest? {
+        if characters == "?" || (shift && characters == "/") { return .showShortcuts }
+        if characters == "[" { return .adjustSize(-1) }
+        if characters == "]" { return .adjustSize(1) }
+        if let digit = Int(characters), (1...9).contains(digit) { return .paletteColor(digit - 1) }
+        if !shift, let tool = EditorTool.allCases.first(where: { $0.shortcutKey == characters.lowercased() }) {
+            return .selectTool(tool)
+        }
+        return nil
+    }
+
+    private func nudgeSelection(keyCode: UInt16, large: Bool) {
+        let amount: CGFloat = large ? 10 : 1
+        let delta: CGPoint
+        switch keyCode {
+        case 123: delta = CGPoint(x: -amount, y: 0)
+        case 124: delta = CGPoint(x: amount, y: 0)
+        case 125: delta = CGPoint(x: 0, y: amount)
+        default: delta = CGPoint(x: 0, y: -amount)
+        }
+        for index in annotations.indices where selectedIDs.contains(annotations[index].id) {
+            var moved = AnnotationCanvasGeometry.translated(annotations[index], by: delta)
+            if moved.kind == .crop { moved = clampedCrop(moved, keepingSize: true) }
+            annotations[index] = moved
+        }
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Move", coalescingKey: "nudge"))
+        onOverlayLayoutChanged?()
+    }
+
+    // MARK: Style
+
+    /// Applies a style edit to every selected annotation it fits. Returns
+    /// whether anything changed. While text is being edited, color goes to
+    /// the selected characters; other edits update the annotation and are
+    /// recorded for Undo when editing ends.
+    @discardableResult
+    func applyStyleEdit(_ edit: AnnotationStyleEdit, coalescingKey: String? = nil) -> Bool {
+        if textEditor != nil, case let .color(color) = edit {
+            setTextForegroundColor(color.nsColor)
+            return true
+        }
+        var changed = false
+        for index in annotations.indices where selectedIDs.contains(annotations[index].id) {
+            var annotation = annotations[index]
+            guard edit.apply(to: &annotation) else { continue }
+            switch edit {
+            case .counterSize:
+                annotation.frame = CanvasRect(AnnotationCanvasGeometry.defaultCounterFrame(
+                    centeredAt: CGPoint(x: annotation.frame.cgRect.midX, y: annotation.frame.cgRect.midY),
+                    annotation: annotation
+                ))
+            case .counterNumber, .paste:
+                if annotation.kind == .counter {
+                    annotation.frame = CanvasRect(AnnotationCanvasGeometry.counterFrameEnsuringTextFits(annotation))
+                }
+            default:
+                break
+            }
+            annotations[index] = annotation
+            changed = true
+        }
+        guard changed else { return false }
+        if let editingTextID, selectedIDs.contains(editingTextID) {
+            // Recorded together with the typing when editing ends.
+            needsDisplay = true
+        } else {
+            onAnnotationsChanged?(annotations, AnnotationChange(actionName: edit.actionName, coalescingKey: coalescingKey))
+        }
+        onSelectionChanged?(selectedAnnotations)
+        onOverlayLayoutChanged?()
+        return true
+    }
+
+    /// Locks (or frees) the crop aspect and fits the current crop to it.
+    func setCropAspect(_ aspect: CGFloat?) {
+        cropAspect = aspect
+        guard let aspect,
+              let index = annotations.lastIndex(where: { $0.kind == .crop }) else { return }
+        let fitted = AnnotationCanvasGeometry.fitted(aspect: aspect, in: annotations[index].frame.cgRect.standardized)
+        guard fitted != annotations[index].frame.cgRect else { return }
+        annotations[index].frame = CanvasRect(fitted)
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Change Crop"))
+        onOverlayLayoutChanged?()
+    }
+
+    var hasCrop: Bool { annotations.contains { $0.kind == .crop } }
+
+    func removeCrop() {
+        guard hasCrop else { return }
+        annotations.removeAll { $0.kind == .crop }
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Remove Crop"))
+    }
+
+    // MARK: Text editing
+
+    /// Ends text editing for clicks on the canvas area outside the text box.
+    /// Clicks on the style bar or toolbar keep editing alive so formatting
+    /// can be applied to the text being typed.
     func commitTextEditingIfClickIsOutside(_ event: NSEvent) {
-        guard let editor = textEditor else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        if !editor.frame.contains(point) { commitTextEditing() }
+        guard let editor = textEditor,
+              event.window === window,
+              let content = window?.contentView,
+              let scrollView = enclosingScrollView else { return }
+        let location = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        guard let hit = content.hitTest(location),
+              hit.isDescendant(of: scrollView),
+              !hit.isDescendant(of: editor) else { return }
+        commitTextEditing()
     }
 
     func commitTextEditing() {
@@ -407,17 +1026,18 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         discardTextEditingOverlay()
         if isEmpty {
             annotations.remove(at: index)
-            selectedID = nil
-            hideTextToolbar()
-            if !wasNew { onAnnotationsChanged?(annotations) }
+            setSelection([])
+            if !wasNew { onAnnotationsChanged?(annotations, AnnotationChange(actionName: "Delete Text")) }
         } else {
-            selectedID = editingTextID
             if wasNew || original != annotations[index] {
-                onAnnotationsChanged?(annotations)
+                onAnnotationsChanged?(annotations, AnnotationChange(actionName: wasNew ? "Add Text" : "Edit Text"))
             }
-            showTextToolbar(for: editingTextID)
+            setSelection([editingTextID])
+            onSelectionChanged?(selectedAnnotations)
         }
-        window?.makeFirstResponder(self)
+        if window?.firstResponder is NSTextView { window?.makeFirstResponder(self) }
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
         needsDisplay = true
     }
 
@@ -436,32 +1056,46 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         editor.isRichText = true
         editor.importsGraphics = false
         editor.allowsUndo = true
+        editor.usesFindBar = false
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isAutomaticTextReplacementEnabled = false
         editor.isVerticallyResizable = true
-        editor.isHorizontallyResizable = false
-        editor.minSize = CGSize(width: annotation.frame.width, height: annotation.frame.height)
-        editor.maxSize = CGSize(width: annotation.frame.width, height: .greatestFiniteMagnitude)
         editor.textContainerInset = CGSize(width: 2, height: 2)
         editor.textContainer?.lineFragmentPadding = 0
-        editor.textContainer?.widthTracksTextView = true
         editor.textContainer?.heightTracksTextView = false
+        if annotation.textSizing == .autoWidth {
+            // Grows with the text up to the canvas edge, then wraps there —
+            // the same width `fittedTextFrame` stores, so layout survives commit.
+            let available = autoWidthLimit(forOriginX: annotation.frame.x)
+            editor.isHorizontallyResizable = true
+            editor.textContainer?.widthTracksTextView = false
+            editor.textContainer?.containerSize = CGSize(width: available - editor.textContainerInset.width * 2, height: .greatestFiniteMagnitude)
+            editor.minSize = CGSize(width: 8, height: annotation.frame.height)
+            editor.maxSize = CGSize(width: available, height: .greatestFiniteMagnitude)
+        } else {
+            editor.isHorizontallyResizable = false
+            editor.textContainer?.widthTracksTextView = true
+            editor.minSize = CGSize(width: annotation.frame.width, height: annotation.frame.height)
+            editor.maxSize = CGSize(width: annotation.frame.width, height: .greatestFiniteMagnitude)
+        }
         let attributedText = RichTextBridge.attributedString(for: annotation)
         editor.textStorage?.setAttributedString(attributedText)
         if attributedText.length == 0 {
-            editor.typingAttributes = RichTextBridge.attributes(for: RichTextBridge.defaultStyle(for: annotation))
+            editor.typingAttributes = RichTextBridge.attributes(for: isNew ? textStyle : RichTextBridge.defaultStyle(for: annotation))
         }
+        editor.insertionPointColor = AnnotationPainter.primaryTextColor(of: annotation).nsColor
         editor.delegate = self
-        editor.onEscape = { [weak self] in
-            self?.commitTextEditing()
-            self?.hideTextToolbar()
-        }
+        editor.onEscape = { [weak self] in self?.handleEscape() }
         editor.setAccessibilityLabel("Text annotation editor")
 
+        textUndoManager = UndoManager()
         textEditor = editor
         editingTextID = annotationID
-        textMinimumHeight = annotation.frame.height
+        textMinimumHeight = isNew ? annotation.frame.height : 8
         textEditingOriginalAnnotation = annotation
         isEditingNewText = isNew
-        selectedID = annotationID
+        setSelection([annotationID])
         addSubview(editor)
         window?.makeFirstResponder(editor)
         if selectAll {
@@ -470,8 +1104,15 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
             editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
         }
         resizeTextEditorToFit()
-        showTextToolbar(for: annotationID)
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
         needsDisplay = true
+    }
+
+    /// After a style-bar control is used mid-typing, put the caret back.
+    func refocusTextEditor() {
+        guard let textEditor, window?.firstResponder !== textEditor else { return }
+        window?.makeFirstResponder(textEditor)
     }
 
     private func discardTextEditingOverlay() {
@@ -482,15 +1123,23 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         textMinimumHeight = 0
         textEditingOriginalAnnotation = nil
         isEditingNewText = false
+        textUndoManager = nil
+    }
+
+    /// Typing gets its own undo stack, so ⌘Z while editing undoes keystrokes
+    /// and nothing from a finished editing session lingers in the window's stack.
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        textUndoManager
     }
 
     func textDidChange(_ notification: Notification) {
         syncTextAnnotation(resizeToFit: true)
-        refreshTextToolbar()
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        refreshTextToolbar()
+        notifyTextFormatting()
     }
 
     private func syncTextAnnotation(resizeToFit: Bool) {
@@ -503,6 +1152,9 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         annotations[index].text = document.string
         annotations[index].richText = document
         annotations[index].frame = CanvasRect(editor.frame)
+        if let first = document.runs.first?.style {
+            editor.insertionPointColor = first.foregroundColor.nsColor
+        }
         needsDisplay = true
     }
 
@@ -510,9 +1162,23 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         guard let editor = textEditor,
               let layoutManager = editor.layoutManager,
               let textContainer = editor.textContainer else { return }
-        layoutManager.ensureLayout(for: textContainer)
-        let usedHeight = ceil(layoutManager.usedRect(for: textContainer).height + editor.textContainerInset.height * 2)
         var frame = editor.frame
+        if editor.isHorizontallyResizable {
+            let limit = autoWidthLimit(forOriginX: frame.minX)
+            let inset = editor.textContainerInset.width * 2
+            // Measure at the canvas limit so typing can grow the box and wrap.
+            textContainer.containerSize = CGSize(width: limit - inset, height: .greatestFiniteMagnitude)
+            layoutManager.ensureLayout(for: textContainer)
+            let measured = layoutManager.usedRect(for: textContainer)
+            // Leave room for the caret at the end of the line.
+            frame.size.width = min(max(8, ceil(measured.width + inset + 2)), limit)
+            // Align glyphs inside the actual box, not the wider measurement container.
+            textContainer.containerSize = CGSize(width: frame.width - inset, height: .greatestFiniteMagnitude)
+        }
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let typingHeight = ((editor.typingAttributes[.font] as? NSFont).map { layoutManager.defaultLineHeight(for: $0) } ?? 0)
+        let usedHeight = ceil(max(used.height, typingHeight) + editor.textContainerInset.height * 2)
         frame.size.height = min(
             max(textMinimumHeight, usedHeight, 8),
             max(8, bounds.maxY - frame.minY)
@@ -520,44 +1186,46 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         editor.frame = frame
     }
 
-    private func showTextToolbar(for annotationID: UUID) {
-        guard let annotation = annotations.first(where: { $0.id == annotationID }),
-              annotation.kind == .text,
-              window != nil else { return }
-        hideTextToolbar()
-        let controller = TextFormattingToolbarController(target: self)
-        let popover = NSPopover()
-        popover.behavior = .applicationDefined
-        popover.animates = false
-        popover.delegate = self
-        popover.contentViewController = controller
-        textToolbarController = controller
-        textToolbarPopover = popover
-        controller.loadViewIfNeeded()
-        controller.update(style: currentTextStyle())
-        popover.show(
-            relativeTo: annotation.frame.cgRect.insetBy(dx: -3, dy: -3),
-            of: self,
-            preferredEdge: .minY
+    /// The frame a text annotation needs for its content: auto-width text
+    /// shrinks or grows to its longest line; fixed-width text keeps its width.
+    func fittedTextFrame(for annotation: Annotation) -> CGRect {
+        let attributed = RichTextBridge.attributedString(for: annotation)
+        var frame = annotation.frame.cgRect
+        let autoWidth = annotation.textSizing == .autoWidth
+        let limit = autoWidthLimit(forOriginX: frame.minX)
+        // Auto-width text wraps at the canvas edge, exactly like the editor,
+        // and is measured at that width so the height includes every line.
+        let layoutWidth = autoWidth ? max(1, limit - 4) : max(1, frame.width - 4)
+        let measured = attributed.boundingRect(
+            with: CGSize(width: layoutWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
         )
+        if autoWidth {
+            frame.size.width = min(max(8, ceil(measured.width + 6)), limit)
+        }
+        frame.size.height = min(max(8, ceil(measured.height + 4)), max(8, bounds.maxY - frame.minY))
+        return frame
     }
 
-    private func hideTextToolbar() {
-        textToolbarPopover?.close()
-        textToolbarPopover = nil
-        textToolbarController = nil
+    /// Widest an auto-width text box starting at `x` may grow before wrapping.
+    private func autoWidthLimit(forOriginX x: Double) -> CGFloat {
+        max(8, bounds.maxX - CGFloat(x))
     }
 
-    func popoverDidClose(_ notification: Notification) {
-        guard notification.object as? NSPopover === textToolbarPopover else { return }
-        textToolbarPopover = nil
-        textToolbarController = nil
+    private func notifyTextFormatting() {
+        onTextFormattingChanged?(currentTextFormatting)
     }
 
-    private func refreshTextToolbar() {
-        textToolbarController?.update(style: currentTextStyle())
+    /// Formatting at the caret, or of the first selected text, with the size
+    /// in points; nil when no text is targeted. Always read live, so it is
+    /// correct after Undo replaces the annotations.
+    var currentTextFormatting: RichTextStyle? {
+        guard var style = currentTextStyle() else { return nil }
+        style.fontSize = style.fontSize / Double(max(styleScale, 0.01))
+        return style
     }
 
+    /// Formatting at the caret (canvas pixels), or of the first selected text.
     private func currentTextStyle() -> RichTextStyle? {
         if let editor = textEditor {
             let fallback: RichTextStyle
@@ -578,68 +1246,60 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
                 fallback: fallback
             )
         }
-        guard let selectedID,
-              let annotation = annotations.first(where: { $0.id == selectedID }) else { return nil }
+        guard let annotation = selectedAnnotations.first(where: { $0.kind == .text }) else { return nil }
         return annotation.richText?.runs.first?.style ?? RichTextBridge.defaultStyle(for: annotation)
     }
 
+    // MARK: EditorTextFormattingTarget (sizes in points)
+
     func setTextFontFamily(_ family: String) {
-        mutateSelectedTextStyle { $0.fontFamily = family }
+        mutateSelectedTextStyle(actionName: "Change Font") { $0.fontFamily = family }
     }
 
     func setTextFontSize(_ size: CGFloat) {
-        mutateSelectedTextStyle { $0.fontSize = min(max(1, size), 512) }
+        let pixels = Double(min(max(1, size), 512) * max(styleScale, 0.01))
+        mutateSelectedTextStyle(actionName: "Change Font Size") { $0.fontSize = pixels }
     }
 
     func toggleTextBold() {
         let value = !(currentTextStyle()?.isBold ?? false)
-        mutateSelectedTextStyle { $0.isBold = value }
+        mutateSelectedTextStyle(actionName: "Bold") { $0.isBold = value }
     }
 
     func toggleTextItalic() {
         let value = !(currentTextStyle()?.isItalic ?? false)
-        mutateSelectedTextStyle { $0.isItalic = value }
+        mutateSelectedTextStyle(actionName: "Italic") { $0.isItalic = value }
     }
 
     func toggleTextUnderline() {
         let value = !(currentTextStyle()?.isUnderlined ?? false)
-        mutateSelectedTextStyle { $0.isUnderlined = value }
+        mutateSelectedTextStyle(actionName: "Underline") { $0.isUnderlined = value }
     }
 
     func toggleTextStrikethrough() {
         let value = !(currentTextStyle()?.isStruckThrough ?? false)
-        mutateSelectedTextStyle { $0.isStruckThrough = value }
+        mutateSelectedTextStyle(actionName: "Strikethrough") { $0.isStruckThrough = value }
     }
 
     func setTextForegroundColor(_ color: NSColor) {
-        mutateSelectedTextStyle { $0.foregroundColor = RGBAColor(color) }
+        mutateSelectedTextStyle(actionName: "Change Color") { $0.foregroundColor = RGBAColor(color) }
     }
 
-    func toggleTextBackground() {
-        let current = currentTextStyle()?.backgroundColor
-        mutateSelectedTextStyle {
-            $0.backgroundColor = current == nil
-                ? RGBAColor(red: 1, green: 0.86, blue: 0.2, alpha: 0.65)
-                : nil
-        }
-    }
-
-    func setTextBackgroundColor(_ color: NSColor) {
-        mutateSelectedTextStyle { $0.backgroundColor = RGBAColor(color) }
+    func setTextBackgroundColor(_ color: NSColor?) {
+        mutateSelectedTextStyle(actionName: "Change Highlight") { $0.backgroundColor = color.map(RGBAColor.init) }
     }
 
     func setTextAlignment(_ alignment: RichTextAlignment) {
-        mutateSelectedTextStyle(usesParagraphRange: true) { $0.alignment = alignment }
+        mutateSelectedTextStyle(actionName: "Change Alignment", usesParagraphRange: true) { $0.alignment = alignment }
     }
 
     private func mutateSelectedTextStyle(
+        actionName: String,
         usesParagraphRange: Bool = false,
         _ mutation: (inout RichTextStyle) -> Void
     ) {
-        guard let selectedID,
-              let selectedIndex = annotations.firstIndex(where: { $0.id == selectedID && $0.kind == .text }) else { return }
         guard let editor = textEditor else {
-            mutateTextAnnotation(at: selectedIndex, mutation)
+            mutateSelectedTextAnnotations(actionName: actionName, mutation)
             return
         }
         guard let editingTextID,
@@ -670,77 +1330,57 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
             editor.setSelectedRange(selectedRange)
         }
         syncTextAnnotation(resizeToFit: true)
-        refreshTextToolbar()
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
     }
 
-    private func mutateTextAnnotation(
-        at index: Int,
-        _ mutation: (inout RichTextStyle) -> Void
-    ) {
-        var annotation = annotations[index]
-        let fallback = RichTextBridge.defaultStyle(for: annotation)
-        let attributed = RichTextBridge.attributedString(for: annotation)
-        let fullRange = NSRange(location: 0, length: attributed.length)
-        guard fullRange.length > 0 else { return }
+    /// Restyles every run of every selected text annotation (not editing).
+    private func mutateSelectedTextAnnotations(actionName: String, _ mutation: (inout RichTextStyle) -> Void) {
+        var changed = false
+        for index in annotations.indices where selectedIDs.contains(annotations[index].id) && annotations[index].kind == .text {
+            var annotation = annotations[index]
+            let fallback = RichTextBridge.defaultStyle(for: annotation)
+            let attributed = RichTextBridge.attributedString(for: annotation)
+            let fullRange = NSRange(location: 0, length: attributed.length)
+            guard fullRange.length > 0 else { continue }
 
-        var replacements: [(NSRange, [NSAttributedString.Key: Any])] = []
-        attributed.enumerateAttributes(in: fullRange, options: []) { values, range, _ in
-            var style = RichTextBridge.style(from: values, fallback: fallback)
-            mutation(&style)
-            replacements.append((range, RichTextBridge.attributes(for: style)))
+            var replacements: [(NSRange, [NSAttributedString.Key: Any])] = []
+            attributed.enumerateAttributes(in: fullRange, options: []) { values, range, _ in
+                var style = RichTextBridge.style(from: values, fallback: fallback)
+                mutation(&style)
+                replacements.append((range, RichTextBridge.attributes(for: style)))
+            }
+            attributed.beginEditing()
+            for (range, attributes) in replacements {
+                attributed.setAttributes(attributes, range: range)
+            }
+            attributed.endEditing()
+
+            let document = RichTextBridge.document(from: attributed, fallback: fallback)
+            annotation.text = document.string
+            annotation.richText = document
+            if let first = document.runs.first?.style {
+                annotation.style.fontSize = first.fontSize
+                annotation.style.strokeColor = first.foregroundColor
+            }
+            annotation.frame = CanvasRect(fittedTextFrame(for: annotation))
+            guard annotation != annotations[index] else { continue }
+            annotations[index] = annotation
+            changed = true
         }
-        attributed.beginEditing()
-        for (range, attributes) in replacements {
-            attributed.setAttributes(attributes, range: range)
-        }
-        attributed.endEditing()
-
-        let document = RichTextBridge.document(from: attributed, fallback: fallback)
-        annotation.text = document.string
-        annotation.richText = document
-        var frame = annotation.frame.cgRect
-        let layoutWidth = max(1, frame.width - 4)
-        let requiredHeight = ceil(attributed.boundingRect(
-            with: CGSize(width: layoutWidth, height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading]
-        ).height + 4)
-        frame.size.height = min(
-            max(frame.height, requiredHeight),
-            max(8, bounds.maxY - frame.minY)
-        )
-        annotation.frame = CanvasRect(frame)
-        annotations[index] = annotation
-        onAnnotationsChanged?(annotations)
-        refreshTextToolbar()
+        guard changed else { return }
+        onAnnotationsChanged?(annotations, AnnotationChange(actionName: actionName))
+        onSelectionChanged?(selectedAnnotations)
+        notifyTextFormatting()
+        onOverlayLayoutChanged?()
     }
 
-    func applyCounterStyleToSelection(color: RGBAColor, fontSize: Double) {
-        guard let selectedID,
-              let index = annotations.firstIndex(where: { $0.id == selectedID }),
-              annotations[index].kind == .counter else { return }
-        var annotation = annotations[index]
-        guard annotation.style.strokeColor != color || annotation.style.fontSize != fontSize else { return }
-        annotation.style.strokeColor = color
-        annotation.style.fontSize = fontSize
-        annotation.frame = CanvasRect(AnnotationCanvasGeometry.counterFrameEnsuringTextFits(annotation))
-        annotations[index] = annotation
-        onAnnotationsChanged?(annotations)
-    }
+    // MARK: Cursor and hover
 
-    func applyStrokeToSelection(color: RGBAColor, lineWidth: Double) {
-        guard let selectedID,
-              let index = annotations.firstIndex(where: { $0.id == selectedID }),
-              EditorTool(rawValue: annotations[index].kind.rawValue)?.usesStrokeWidth == true else { return }
-        var annotation = annotations[index]
-        guard annotation.style.strokeColor != color || annotation.style.lineWidth != lineWidth else { return }
-        annotation.style.strokeColor = color
-        annotation.style.lineWidth = lineWidth
-        annotations[index] = annotation
-        onAnnotationsChanged?(annotations)
-    }
+    private var magnification: CGFloat { enclosingScrollView?.magnification ?? 1 }
 
     private func overlayMetric(_ screenPoints: CGFloat) -> CGFloat {
-        screenPoints / max(enclosingScrollView?.magnification ?? 1, 0.01)
+        screenPoints / max(magnification, 0.01)
     }
 
     private var hoverTrackingArea: NSTrackingArea?
@@ -761,12 +1401,24 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        guard dragOperation == nil else { return }
-        setCursor(for: AnnotationCanvasGeometry.clamped(convert(event.locationInWindow, from: nil), to: bounds))
+        guard !isInteracting else { return }
+        let point = AnnotationCanvasGeometry.clamped(convert(event.locationInWindow, from: nil), to: bounds)
+        if tool == .select, !isOCRSelectionActive, textEditor == nil {
+            hoveredID = AnnotationCanvasGeometry.annotation(
+                at: point,
+                in: annotations,
+                tolerance: overlayMetric(5),
+                selectedIDs: selectedIDs
+            )?.id
+        } else {
+            hoveredID = nil
+        }
+        setCursor(for: point)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        hoveredID = nil
         NSCursor.arrow.set()
         currentCursor = .arrow
     }
@@ -779,30 +1431,30 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
     }
 
     private func cursorForPoint(_ point: CGPoint) -> NSCursor {
-        guard tool == .select,
-              let selectedID,
-              let annotation = annotations.first(where: { $0.id == selectedID }) else { return .arrow }
-        if annotation.kind == .line || annotation.kind == .arrow,
-           let start = annotation.points.first?.cgPoint,
-           let end = annotation.points.last?.cgPoint {
-            return AnnotationCanvasGeometry.selectionHandle(at: start, size: overlayMetric(20)).contains(point)
-                || AnnotationCanvasGeometry.selectionHandle(at: end, size: overlayMetric(20)).contains(point)
-                ? .pointingHand
-                : .arrow
+        if isOCRSelectionActive { return .iBeam }
+        if selectedIDs.count == 1,
+           let annotation = selectedAnnotations.first,
+           let handle = AnnotationCanvasGeometry.handles(
+               for: annotation,
+               selectionPadding: overlayMetric(5),
+               handleSize: overlayMetric(20)
+           ).first(where: { $0.rect.contains(point) }) {
+            switch handle.operation {
+            case .startPoint, .endPoint: return .pointingHand
+            case .resizeTopLeft, .resizeBottomRight: return cachedMainDiagonalCursor
+            case .resizeTopRight, .resizeBottomLeft: return cachedAntiDiagonalCursor
+            case .resizeTop, .resizeBottom: return .resizeUpDown
+            case .resizeLeft, .resizeRight: return .resizeLeftRight
+            case .move: return .openHand
+            }
         }
-        guard let index = AnnotationCanvasGeometry.resizeHandles(
-            for: AnnotationCanvasGeometry.selectionFrame(for: annotation, overlayPadding: overlayMetric(5)),
-            size: overlayMetric(20)
-        )
-            .firstIndex(where: { $0.contains(point) }) else { return .arrow }
-        switch index {
-        case 0, 3: return cachedMainDiagonalCursor
-        case 1, 2: return cachedAntiDiagonalCursor
-        case 4: return .resizeUp
-        case 5: return .resizeDown
-        case 6: return .resizeLeft
-        case 7: return .resizeRight
-        default: return .arrow
+        switch tool {
+        case .select:
+            return hoveredID == nil ? .arrow : .openHand
+        case .text:
+            return .iBeam
+        default:
+            return .crosshair
         }
     }
 

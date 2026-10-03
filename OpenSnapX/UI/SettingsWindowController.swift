@@ -17,6 +17,7 @@ final class SettingsWindowController: NSWindowController {
     private let retention = NSPopUpButton()
     private let cursor = NSButton(checkboxWithTitle: "Include the pointer in captures", target: nil, action: nil)
     private let captureSound = NSButton(checkboxWithTitle: "Play a sound after capture", target: nil, action: nil)
+    private let freezeScreen = NSButton(checkboxWithTitle: "Freeze screen while selecting", target: nil, action: nil)
     private let launch = NSButton(checkboxWithTitle: "Launch OpenSnapX at login", target: nil, action: nil)
     private let historyStorageLabel = NSTextField(labelWithString: "Calculating…")
     private let clearHistoryButton = NSButton(title: "Clear History…", target: nil, action: nil)
@@ -234,6 +235,10 @@ final class SettingsWindowController: NSWindowController {
         )
         cursor.state = settings.includeCursor ? .on : .off
         captureSound.state = settings.captureSoundEnabled ? .on : .off
+        freezeScreen.state = settings.freezeScreenWhileSelecting ? .on : .off
+        freezeScreen.toolTip = "Captures the screen before you drag, so menus and tooltips stay put, and shows a magnifier while selecting an area"
+        freezeScreen.setAccessibilityLabel("Freeze screen while selecting")
+        freezeScreen.setAccessibilityHelp(freezeScreen.toolTip)
         // SMAppService is the source of truth; the stored bool can drift if the
         // user toggles Login Items in System Settings. Reconcile on every open.
         let loginEnabled = SMAppService.mainApp.status == .enabled
@@ -247,7 +252,7 @@ final class SettingsWindowController: NSWindowController {
 
         retention.target = self
         retention.action = #selector(historyRetentionSelectionChanged)
-        for control in [cursor, captureSound] {
+        for control in [cursor, captureSound, freezeScreen] {
             control.target = self
             control.action = #selector(preferencesChanged)
         }
@@ -313,6 +318,7 @@ final class SettingsWindowController: NSWindowController {
         cursor.font = .systemFont(ofSize: 13)
         captureSound.font = .systemFont(ofSize: 13)
         launch.font = .systemFont(ofSize: 13)
+        freezeScreen.font = .systemFont(ofSize: 13)
         cursor.widthAnchor.constraint(equalToConstant: 210).isActive = true
         let checkSpacer = NSView()
         checkSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -323,7 +329,11 @@ final class SettingsWindowController: NSWindowController {
         launchSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let launchRow = horizontalStack([launch, launchSpacer], spacing: 0)
         launchRow.edgeInsets = NSEdgeInsets(top: 0, left: 34, bottom: 0, right: 0)
-        let checks = verticalStack([captureChecks, launchRow], spacing: 8)
+        let freezeSpacer = NSView()
+        freezeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let freezeRow = horizontalStack([freezeScreen, freezeSpacer], spacing: 0)
+        freezeRow.edgeInsets = NSEdgeInsets(top: 0, left: 34, bottom: 0, right: 0)
+        let checks = verticalStack([captureChecks, freezeRow, launchRow], spacing: 8)
 
         return verticalStack([heading, options, checks], spacing: 10)
     }
@@ -621,6 +631,7 @@ final class SettingsWindowController: NSWindowController {
     @objc private func preferencesChanged() {
         settings.includeCursor = cursor.state == .on
         settings.captureSoundEnabled = captureSound.state == .on
+        settings.freezeScreenWhileSelecting = freezeScreen.state == .on
     }
 
     @objc private func exportPreferencesChanged() {

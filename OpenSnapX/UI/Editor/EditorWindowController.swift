@@ -24,7 +24,7 @@ private struct EnhancePreviewImages: @unchecked Sendable {
 }
 
 @MainActor
-final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorToolbarControllerDelegate {
+final class EditorWindowController: NSWindowController, NSWindowDelegate, EditorToolbarControllerDelegate, NSMenuItemValidation {
     var isRetainedInHistory: Bool { retainsCaptureInHistory }
 
     private var session: CaptureSession
@@ -56,6 +56,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var isDiscardingCapture = false
     private var isPreparingEnhancement = false
     private var displayedCanvasMagnification: CGFloat = 1
+    private let stylePreferenceStore: any EditorStylePreferenceStore
+    private var styleSession: EditorStyleSession?
+    private var undoCoalescer = UndoCoalescer()
+    private var lastSelectedIDs = Set<UUID>()
+    private var shortcutPopover: NSPopover?
 
     init(
         session: CaptureSession,
@@ -70,6 +75,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         isSmartRedactAppleIntelligenceEnabled: @escaping () -> Bool = { SettingsStore.shared.smartRedactAppleIntelligenceEnabled },
         initialPersistence: Task<Void, Error>? = nil,
         retainsCaptureInHistory: Bool = true,
+        stylePreferenceStore: (any EditorStylePreferenceStore)? = nil,
         onSessionSaved: @escaping (UUID) -> Void,
         onDiscardCapture: @escaping (UUID) async throws -> Void
     ) {
@@ -85,13 +91,15 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         self.isSmartRedactAppleIntelligenceEnabled = isSmartRedactAppleIntelligenceEnabled
         self.initialPersistence = initialPersistence
         self.retainsCaptureInHistory = retainsCaptureInHistory
+        self.stylePreferenceStore = stylePreferenceStore ?? SettingsStore.shared
         self.onSessionSaved = onSessionSaved
         self.onDiscardCapture = onDiscardCapture
         canvas = EditorCanvasView(
             image: image,
             canvasSize: session.manifest.outputPixelSize,
             annotations: session.annotations,
-            ocrResults: session.ocrResults
+            ocrResults: session.ocrResults,
+            displayScale: session.manifest.displayScale
         )
         toolbar = EditorToolbarController(
             originalPixelSize: CGSize(width: image.width, height: image.height),
@@ -114,8 +122,20 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         window.delegate = self
         toolbar.delegate = self
         configureUI()
-        canvas.onAnnotationsChanged = { [weak self] annotations in self?.annotationsChanged(annotations) }
-        canvas.onSelectionChanged = { [weak self] annotation in self?.toolbar.updateSelection(annotation) }
+        configureStyleSession()
+        for name in [NSNotification.Name.NSUndoManagerDidUndoChange, NSNotification.Name.NSUndoManagerDidRedoChange] {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(undoHistoryDidChange(_:)),
+                name: name,
+                object: window.undoManager
+            )
+        }
+        canvas.onAnnotationsChanged = { [weak self] annotations, change in self?.annotationsChanged(annotations, change: change) }
+        canvas.onSelectionChanged = { [weak self] selection in self?.selectionChanged(selection) }
+        canvas.onTextFormattingChanged = { [weak self] style in self?.styleSession?.textFormattingChanged(style) }
+        canvas.onOverlayLayoutChanged = { [weak self] in self?.styleSession?.layout() }
+        canvas.onRequest = { [weak self] request in self?.handleCanvasRequest(request) }
         canvas.onOCRSelection = { [weak self] results in self?.copyOCRResults(results) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.window?.isKeyWindow == true else { return event }
@@ -144,7 +164,15 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 
     func windowDidResize(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in self?.alignWindowControls() }
+        DispatchQueue.main.async { [weak self] in
+            self?.alignWindowControls()
+            self?.styleSession?.layout()
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Another editor may have changed the remembered styles meanwhile.
+        styleSession?.reloadPreferences()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
@@ -153,6 +181,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     func windowWillClose(_ notification: Notification) {
         canvas.commitTextEditing()
+        shortcutPopover?.close()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
@@ -170,6 +199,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
+        NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSUndoManagerDidUndoChange, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSUndoManagerDidRedoChange, object: nil)
         guard !isDiscardingCapture, retainsCaptureInHistory else { return }
         let session = self.session
         Task {
@@ -242,6 +273,32 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         }
     }
 
+    private func configureStyleSession() {
+        guard let content = window?.contentView else { return }
+        let styleSession = EditorStyleSession(
+            canvas: canvas,
+            hostView: content,
+            scrollView: scrollView,
+            styleScale: currentStyleScale,
+            imageSize: session.manifest.outputPixelSize,
+            store: stylePreferenceStore
+        )
+        styleSession.onSelectTool = { [weak self] tool in self?.applyTool(tool) }
+        styleSession.onColorChanged = { [weak self] color in self?.toolbar.setDisplayedColor(color) }
+        self.styleSession = styleSession
+        styleSession.toolChanged()
+    }
+
+    /// Canvas pixels per point: the capture's display scale times the
+    /// non-destructive resize ratio, so sizes shown in points stay true.
+    private var currentStyleScale: Double {
+        let display = session.manifest.displayScale.isFinite ? max(1, session.manifest.displayScale) : 1
+        return display * AnnotationEffects.resizeScale(
+            sourcePixelSize: CGSize(width: session.manifest.pixelWidth, height: session.manifest.pixelHeight),
+            outputPixelSize: session.manifest.outputPixelSize
+        )
+    }
+
     private func alignWindowControls() {
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
         let editorBar = toolbar.view
@@ -270,7 +327,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         case .clearAllEdits: clearAllEdits()
         case .discardCapture: confirmDiscardCapture()
         case let .selectTool(tool): applyTool(tool)
-        case let .changeStyle(style): applyToolbarStyle(style)
+        case let .changeColor(color): styleSession?.setColor(color)
         case let .copyColorHex(hex):
             exportService.copyText(hex)
             noticePresenter.show("Copied \(hex)", style: .success)
@@ -279,48 +336,51 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         case .showBackdrop: showBackdrop()
         case .smartRedact: showSmartRedact()
         case .enhanceScreenshot: showEnhanceScreenshot()
+        case .showShortcuts: showShortcutGuide()
         }
     }
 
     private func applyTool(_ tool: EditorTool) {
         canvas.tool = tool
         toolbar.setActiveTool(tool)
-        configureCanvasStyle(toolbar.style)
+        styleSession?.toolChanged()
     }
 
-    private func applyToolbarStyle(_ style: EditorToolbarStyle) {
-        configureCanvasStyle(style)
-        canvas.applyStrokeToSelection(color: style.color, lineWidth: style.strokeWidth)
-        canvas.applyCounterStyleToSelection(color: style.color, fontSize: style.counterFontSize)
+    private func handleCanvasRequest(_ request: EditorCanvasRequest) {
+        switch request {
+        case let .selectTool(tool): applyTool(tool)
+        case let .adjustSize(direction): styleSession?.adjustSize(direction)
+        case let .paletteColor(index): styleSession?.pickQuickColor(index)
+        case .showShortcuts: showShortcutGuide()
+        case .escape: if canvas.tool != .select { applyTool(.select) }
+        case .copyImage: copyRendered(closingWindow: false)
+        }
     }
 
-    private func configureCanvasStyle(_ style: EditorToolbarStyle) {
-        canvas.style.strokeColor = style.color
-        canvas.style.lineWidth = style.strokeWidth
-        canvas.counterFontSize = style.counterFontSize
-        canvas.style.fillColor = canvas.tool == .redact ? .black : nil
-        canvas.style.opacity = canvas.tool == .highlighter ? 0.38 : 1
+    private func showShortcutGuide() {
+        if let shortcutPopover, shortcutPopover.isShown {
+            shortcutPopover.close()
+            return
+        }
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = EditorShortcutGuideController()
+        shortcutPopover = popover
+        if let anchor = toolbar.moreToolsAnchor {
+            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        } else {
+            popover.show(relativeTo: scrollView.bounds, of: scrollView, preferredEdge: .maxY)
+        }
     }
 
     private func handleLocalKeyDown(_ event: NSEvent) -> NSEvent? {
-        if event.keyCode == 53, canvas.tool != .select {
-            canvas.commitTextEditing()
-            applyTool(.select)
-            return nil
-        }
         guard event.keyCode == 48,
+              event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
               !(window?.firstResponder is NSTextView),
               !(window?.firstResponder is NSTextField) else {
             return event
         }
-        let color = toolbar.style.color.nsColor
-        guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
-        let hex = String(
-            format: "#%02X%02X%02X",
-            Int((srgb.redComponent * 255).rounded()),
-            Int((srgb.greenComponent * 255).rounded()),
-            Int((srgb.blueComponent * 255).rounded())
-        )
+        let hex = (styleSession?.currentColor ?? toolbar.color).hexString
         exportService.copyText(hex)
         noticePresenter.show("Copied \(hex)", style: .success)
         return nil
@@ -328,6 +388,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
 
     @objc private func clipViewBoundsChanged() {
         updateZoom()
+        styleSession?.layout()
     }
 
     private func updateZoom() {
@@ -395,6 +456,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             annotations: geometry.annotations
         )
         toolbar.updateImageSize(session.manifest.outputPixelSize, showsLogicalSize: false)
+        styleSession?.styleScaleChanged(currentStyleScale, imageSize: session.manifest.outputPixelSize)
         fitCanvasAfterResize()
         schedulePersist()
     }
@@ -412,20 +474,40 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         updateZoom()
     }
 
-    private func annotationsChanged(_ annotations: [Annotation]) {
-        let previous = session.annotations
-        window?.undoManager?.registerUndo(withTarget: self) { target in
-            target.replaceAnnotations(previous)
-        }
-        session.annotations = annotations
-        schedulePersist()
+    /// Any undo or redo (annotations, resize, backdrop, Clear All Edits…)
+    /// ends the gesture being coalesced.
+    @objc private func undoHistoryDidChange(_ notification: Notification) {
+        undoCoalescer.reset()
     }
 
-    private func replaceAnnotations(_ annotations: [Annotation]) {
-        let current = session.annotations
-        window?.undoManager?.registerUndo(withTarget: self) { target in target.replaceAnnotations(current) }
+    private func selectionChanged(_ selection: [Annotation]) {
+        // A gesture never spans selections: recoloring A then B is two steps.
+        let ids = Set(selection.map(\.id))
+        if ids != lastSelectedIDs {
+            lastSelectedIDs = ids
+            undoCoalescer.reset()
+        }
+        styleSession?.selectionChanged()
+    }
+
+    /// Records an edit for Undo. Changes that share a coalescing key and
+    /// arrive close together (a slider drag, held arrow keys) become one step.
+    private func annotationsChanged(_ annotations: [Annotation], change: AnnotationChange) {
+        let previous = session.annotations
+        let undoManager = window?.undoManager
+        if undoCoalescer.registersNewStep(
+            for: change,
+            at: Date(),
+            canUndo: undoManager?.canUndo == true,
+            canRedo: undoManager?.canRedo == true,
+            undoActionName: undoManager?.undoActionName ?? ""
+        ) {
+            undoManager?.registerUndo(withTarget: self) { target in
+                target.replaceAnnotations(previous, actionName: change.actionName)
+            }
+            undoManager?.setActionName(change.actionName)
+        }
         session.annotations = annotations
-        canvas.annotations = annotations
         schedulePersist()
     }
 
@@ -437,6 +519,24 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     @objc private func redo() {
         canvas.commitTextEditing()
         window?.undoManager?.redo()
+    }
+
+    // Edit menu Undo/Redo, for when no responder before the window controller handles them.
+    @objc func undo(_ sender: Any?) { undo() }
+    @objc func redo(_ sender: Any?) { redo() }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let undoManager = window?.undoManager else { return false }
+        switch menuItem.action {
+        case #selector(undo(_:)):
+            menuItem.title = undoManager.undoMenuItemTitle
+            return undoManager.canUndo
+        case #selector(redo(_:)):
+            menuItem.title = undoManager.redoMenuItemTitle
+            return undoManager.canRedo
+        default:
+            return true
+        }
     }
 
     private func confirmDiscardCapture() {
@@ -593,7 +693,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             canvasSize: session.manifest.outputPixelSize,
             existingAnnotations: session.annotations,
             service: sensitiveContentDetectionService,
-            allowsAppleIntelligence: isSmartRedactAppleIntelligenceEnabled()
+            allowsAppleIntelligence: isSmartRedactAppleIntelligenceEnabled(),
+            displayScale: session.manifest.displayScale
         ) { [weak self] suggestions, effect in
             self?.applySmartRedactions(suggestions, effect: effect)
         }
@@ -789,10 +890,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         session.annotations = presentation.annotations
         session.manifest.backdrop = presentation.backdrop
         canvas.annotations = presentation.annotations
+        styleSession?.selectionChanged()
         schedulePersist()
     }
 
     private func replaceAnnotations(_ annotations: [Annotation], actionName: String) {
+        undoCoalescer.reset()
         let current = session.annotations
         window?.undoManager?.registerUndo(withTarget: self) { target in
             target.replaceAnnotations(current, actionName: actionName)
@@ -800,17 +903,28 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         window?.undoManager?.setActionName(actionName)
         session.annotations = annotations
         canvas.annotations = annotations
+        styleSession?.selectionChanged()
         schedulePersist()
     }
 
     @objc private func copyRendered() {
+        copyRendered(closingWindow: true)
+    }
+
+    /// The toolbar Copy button finishes the capture; ⌘C with nothing selected
+    /// copies and keeps editing.
+    private func copyRendered(closingWindow: Bool) {
         Task {
             do {
                 await exportService.copy(
                     try await renderedImage(),
                     displayScale: session.manifest.displayScale
                 )
-                window?.close()
+                if closingWindow {
+                    window?.close()
+                } else {
+                    noticePresenter.show("Image copied", style: .success)
+                }
             } catch {
                 present(error)
             }

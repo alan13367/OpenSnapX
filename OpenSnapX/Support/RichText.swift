@@ -28,6 +28,23 @@ enum RichTextBridge {
         return attributed
     }
 
+    /// Stroke-only copy of the annotation's text in its outline color, drawn
+    /// underneath the normal glyphs for `TextEffect.outline`. Backgrounds and
+    /// lines are removed so they are not doubled.
+    static func outlineString(for annotation: Annotation) -> NSAttributedString {
+        let outline = attributedString(for: annotation)
+        let range = NSRange(location: 0, length: outline.length)
+        guard range.length > 0 else { return outline }
+        outline.removeAttribute(.backgroundColor, range: range)
+        outline.removeAttribute(.underlineStyle, range: range)
+        outline.removeAttribute(.strikethroughStyle, range: range)
+        outline.addAttributes([
+            .strokeColor: AnnotationPainter.outlineColor(for: annotation).nsColor,
+            .strokeWidth: AnnotationPainter.outlineStrokePercent
+        ], range: range)
+        return outline
+    }
+
     static func document(from attributedString: NSAttributedString, fallback: RichTextStyle) -> RichTextDocument {
         guard attributedString.length > 0 else {
             return RichTextDocument(string: attributedString.string, runs: [])
@@ -95,23 +112,9 @@ enum RichTextBridge {
         return result
     }
 
+    /// Shared with the exporter so preview and export resolve identical fonts.
     static func font(for style: RichTextStyle) -> NSFont {
-        var traits: NSFontTraitMask = []
-        if style.isBold { traits.insert(.boldFontMask) }
-        if style.isItalic { traits.insert(.italicFontMask) }
-        if let font = NSFontManager.shared.font(
-            withFamily: style.fontFamily,
-            traits: traits,
-            weight: style.isBold ? 9 : 5,
-            size: max(1, style.fontSize)
-        ) {
-            return font
-        }
-        var font = NSFont.systemFont(ofSize: max(1, style.fontSize), weight: style.isBold ? .bold : .regular)
-        if style.isItalic {
-            font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-        }
-        return font
+        RichTextFontResolver.font(for: style)
     }
 
     private static func nsAlignment(_ alignment: RichTextAlignment) -> NSTextAlignment {

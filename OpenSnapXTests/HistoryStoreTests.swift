@@ -126,6 +126,73 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(empty.isEmpty)
     }
 
+    func testRecentDecodesOnlyAsManyPackagesAsNeeded() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let base = Date(timeIntervalSinceNow: -3_600)
+        var ids: [UUID] = []   // newest first
+        for index in 0..<6 {
+            let createdAt = base.addingTimeInterval(TimeInterval(-index * 120))
+            let result = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region, createdAt: createdAt)
+            _ = try await store.create(from: result)
+            // A real package is created just after the capture it stores.
+            try setCreationDate(createdAt.addingTimeInterval(1), of: result.id)
+            ids.append(result.id)
+        }
+
+        let recent = await store.recent(limit: 2)
+
+        XCTAssertEqual(recent.map(\.id), Array(ids.prefix(2)))
+        let decoded = await store.lastRecentDecodeCount
+        XCTAssertEqual(decoded, 2, "older packages must not be decoded once the newest two are known")
+        let all = await store.list()
+        XCTAssertEqual(all.map(\.id), ids, "list() keeps decoding and sorting everything")
+    }
+
+    func testRecentStaysCorrectWhenFilesystemDatesDisagreeWithManifestDates() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let base = Date(timeIntervalSinceNow: -3_600)
+        // The package with the oldest manifest date has the newest filesystem date,
+        // and vice versa: filesystem order is exactly backwards.
+        for index in 0..<5 {
+            let createdAt = base.addingTimeInterval(TimeInterval(-index * 120))
+            let result = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region, createdAt: createdAt)
+            _ = try await store.create(from: result)
+            try setCreationDate(base.addingTimeInterval(TimeInterval(index * 120) + 600), of: result.id)
+        }
+
+        let expected = await store.list().prefix(3).map(\.id)
+        let recent = await store.recent(limit: 3).map(\.id)
+
+        XCTAssertEqual(recent, Array(expected))
+    }
+
+    func testRecentSkipsCorruptPackagesAndStillFillsTheLimit() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        var ids: [UUID] = []
+        for index in 0..<3 {
+            let createdAt = Date(timeIntervalSinceNow: TimeInterval(-3_600 - index * 60))
+            let result = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .window, createdAt: createdAt)
+            _ = try await store.create(from: result)
+            try setCreationDate(createdAt.addingTimeInterval(1), of: result.id)
+            ids.append(result.id)
+        }
+        let corrupt = root.appendingPathComponent("corrupt.opensnapx", isDirectory: true)
+        try FileManager.default.createDirectory(at: corrupt, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: corrupt.appendingPathComponent("manifest.json"))
+
+        let recent = await store.recent(limit: 2)
+
+        XCTAssertEqual(recent.map(\.id), Array(ids.prefix(2)))
+        let beyond = await store.recent(limit: 10)
+        XCTAssertEqual(beyond.map(\.id), ids)
+    }
+
+    func testRecentOnAnEmptyStoreIsEmpty() async {
+        let store = LocalHistoryStore(rootURL: root)
+        let recent = await store.recent(limit: 5)
+        XCTAssertTrue(recent.isEmpty)
+    }
+
     func testStatisticsAndDeleteAllIncludeSavedHistory() async throws {
         let store = LocalHistoryStore(rootURL: root)
         _ = try await store.create(from: CaptureResult(
@@ -155,6 +222,13 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(emptyStatistics, .empty)
         XCTAssertTrue(remaining.isEmpty)
         XCTAssertTrue(rootContents.isEmpty)
+    }
+}
+
+extension HistoryStoreTests {
+    fileprivate func setCreationDate(_ date: Date, of id: UUID) throws {
+        let package = root.appendingPathComponent("\(id.uuidString).opensnapx", isDirectory: true)
+        try FileManager.default.setAttributes([.creationDate: date], ofItemAtPath: package.path)
     }
 }
 

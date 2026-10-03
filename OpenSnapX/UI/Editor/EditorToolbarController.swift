@@ -9,26 +9,16 @@ final class EditorToolbarController: NSViewController {
     private var currentPixelSize: CGSize
     private(set) var showsLogicalImageSize: Bool
     private(set) var activeTool: EditorTool = .select
-    private(set) var style = EditorToolbarStyle(
-        color: RGBAColor(NSColor.systemRed),
-        strokeWidth: 15,
-        counterFontSize: 24
-    )
+    private(set) var color = RGBAColor.red
 
     private let colorWell = NSColorWell()
-    private let widthSlider = NSSlider(value: 15, minValue: 1, maxValue: 28, target: nil, action: nil)
-    private let counterFontSlider = NSSlider(value: 24, minValue: 12, maxValue: 96, target: nil, action: nil)
     private let colorLabel = NSTextField(labelWithString: "#FF0000")
-    private let widthLabel = NSTextField(labelWithString: "15 pt")
-    private let widthCaption = NSTextField(labelWithString: "Stroke width")
     private let imageSizeLabel = NSTextField(labelWithString: "")
     private let zoomLabel = NSTextField(labelWithString: "100%")
     private var colorPalettePopover: NSPopover?
     private var imageSizePopover: NSPopover?
     private var toolButtons: [EditorTool: EditorChromeButton] = [:]
     private var moreToolsButton: EditorChromeButton?
-    private var selectedAnnotationKind: AnnotationKind?
-    private weak var styleMetricGroup: NSView?
     private var hasOCRResults = false
     private var isOCRSelectionActive = false
     private weak var shareButton: EditorChromeButton?
@@ -77,7 +67,7 @@ final class EditorToolbarController: NSViewController {
             info.centerYAnchor.constraint(equalTo: bar.centerYAnchor)
         ])
         view = bar
-        updateStyleLabels()
+        updateColorLabel()
         updateImageSizeLabel()
     }
 
@@ -87,26 +77,14 @@ final class EditorToolbarController: NSViewController {
             button.setSelected(candidate == tool)
         }
         moreToolsButton?.setSelected(toolButtons[tool] == nil)
-        updateStyleLabels()
+        moreToolsButton?.toolTip = toolButtons[tool] == nil ? "More tools • \(tool.displayName) active" : "More tools"
     }
 
-    func updateSelection(_ annotation: Annotation?) {
-        selectedAnnotationKind = annotation?.kind
-        if let annotation,
-           EditorTool(rawValue: annotation.kind.rawValue)?.usesStrokeWidth == true {
-            colorWell.color = annotation.style.strokeColor.nsColor
-            widthSlider.maxValue = max(28, annotation.style.lineWidth)
-            widthSlider.doubleValue = annotation.style.lineWidth
-            style.color = annotation.style.strokeColor
-            style.strokeWidth = annotation.style.lineWidth
-        } else if let annotation, annotation.kind == .counter {
-            colorWell.color = annotation.style.strokeColor.nsColor
-            counterFontSlider.maxValue = max(96, annotation.style.fontSize)
-            counterFontSlider.doubleValue = annotation.style.fontSize
-            style.color = annotation.style.strokeColor
-            style.counterFontSize = annotation.style.fontSize
-        }
-        updateStyleLabels()
+    /// Shows the color the next edit uses (from the selection or the active tool).
+    func setDisplayedColor(_ color: RGBAColor) {
+        self.color = color
+        colorWell.color = color.nsColor
+        updateColorLabel()
     }
 
     func updateImageSize(_ size: CGSize, showsLogicalSize: Bool? = nil) {
@@ -210,12 +188,11 @@ final class EditorToolbarController: NSViewController {
         let stack = chromeStack(spacing: 2)
         stack.setAccessibilityLabel(accessibilityLabel)
         for tool in tools {
-            let button = EditorChromeButton(symbol: tool.symbol, label: tool.rawValue.capitalized, showsSelection: true) { [weak self] in
+            let button = EditorChromeButton(symbol: tool.symbol, label: tool.displayName, showsSelection: true) { [weak self] in
                 self?.selectTool(tool)
             }
-            let hint = toolHint(for: tool)
-            button.toolTip = hint
-            button.setAccessibilityHelp(hint)
+            button.toolTip = tool.tooltip
+            button.setAccessibilityHelp(tool.tooltip)
             button.setSelected(tool == activeTool)
             toolButtons[tool] = button
             stack.addArrangedSubview(button)
@@ -225,7 +202,6 @@ final class EditorToolbarController: NSViewController {
 
     private func makeInfoStrip() -> NSView {
         let colorGroup = makeColorInfo()
-        let widthGroup = makeWidthInfo()
         let sizeGroup = metadataGroup(valueLabel: imageSizeLabel, caption: "Image size")
         sizeGroup.setAccessibilityElement(true)
         sizeGroup.setAccessibilityRole(.button)
@@ -236,7 +212,7 @@ final class EditorToolbarController: NSViewController {
         let zoomGroup = metadataGroup(valueLabel: zoomLabel, caption: "Zoom")
 
         let stack = NSStackView(views: [
-            colorGroup, chromeSeparator(), widthGroup, chromeSeparator(),
+            colorGroup, chromeSeparator(),
             sizeGroup, chromeSeparator(), zoomGroup
         ])
         stack.orientation = .horizontal
@@ -247,10 +223,10 @@ final class EditorToolbarController: NSViewController {
     }
 
     private func makeColorInfo() -> NSView {
-        colorWell.color = style.color.nsColor
+        colorWell.color = color.nsColor
         colorWell.colorWellStyle = .minimal
         colorWell.target = self
-        colorWell.action = #selector(styleChanged)
+        colorWell.action = #selector(colorWellChanged)
         colorWell.pulldownTarget = self
         colorWell.pulldownAction = #selector(showColorPalette(_:))
         colorWell.supportsAlpha = false
@@ -277,23 +253,6 @@ final class EditorToolbarController: NSViewController {
         colorLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(copyColorHex)))
         colorLabel.setAccessibilityLabel("Color hex, click or press Tab to copy")
         return row
-    }
-
-    private func makeWidthInfo() -> NSView {
-        widthLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        widthLabel.textColor = .labelColor
-        widthLabel.alignment = .left
-        widthCaption.font = .systemFont(ofSize: 11)
-        widthCaption.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [widthLabel, widthCaption])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 0
-        stack.setAccessibilityElement(true)
-        stack.setAccessibilityRole(.button)
-        styleMetricGroup = stack
-        stack.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(showStyleMetricPopover(_:))))
-        return stack
     }
 
     @objc private func showColorPalette(_ sender: NSColorWell) {
@@ -374,39 +333,7 @@ final class EditorToolbarController: NSViewController {
 
     private func applyPickedColor(_ color: NSColor) {
         colorWell.color = color
-        styleChanged()
-    }
-
-    @objc private func showStyleMetricPopover(_ sender: NSClickGestureRecognizer) {
-        guard let anchor = sender.view else { return }
-        let slider: NSSlider
-        if isCounterSizeContext {
-            counterFontSlider.target = self
-            counterFontSlider.action = #selector(styleChanged)
-            counterFontSlider.toolTip = "Step number size: 12–96 pt"
-            counterFontSlider.setAccessibilityLabel("Step number size in points")
-            slider = counterFontSlider
-        } else {
-            widthSlider.target = self
-            widthSlider.action = #selector(styleChanged)
-            widthSlider.toolTip = "Stroke width: 1–28 pt"
-            widthSlider.setAccessibilityLabel("Stroke width in points")
-            slider = widthSlider
-        }
-        slider.isContinuous = true
-        slider.controlSize = .small
-        let container = NSView(frame: CGRect(x: 0, y: 0, width: 168, height: 44))
-        slider.frame = CGRect(x: 14, y: 10, width: 140, height: 24)
-        slider.removeFromSuperview()
-        container.addSubview(slider)
-        let controller = NSViewController()
-        controller.view = container
-        let popover = NSPopover()
-        popover.contentSize = container.frame.size
-        popover.behavior = .transient
-        popover.animates = true
-        popover.contentViewController = controller
-        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+        colorWellChanged()
     }
 
     @objc private func showImageSizePopover(_ sender: NSClickGestureRecognizer) {
@@ -439,12 +366,12 @@ final class EditorToolbarController: NSViewController {
     @objc private func showMoreTools(_ sender: NSView) {
         let menu = NSMenu(title: "More tools")
         for tool in [EditorTool.blur, .pixelate, .redact, .crop] {
-            let item = NSMenuItem(title: tool.rawValue.capitalized, action: #selector(selectToolFromMenu(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: tool.displayName, action: #selector(selectToolFromMenu(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = tool.rawValue
             item.image = NSImage(systemSymbolName: tool.symbol, accessibilityDescription: item.title)
             item.state = activeTool == tool ? .on : .off
-            item.toolTip = toolHint(for: tool)
+            item.toolTip = tool.tooltip
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -467,6 +394,12 @@ final class EditorToolbarController: NSViewController {
         backdrop.image = NSImage(systemSymbolName: "sparkles.rectangle.stack", accessibilityDescription: backdrop.title)
         backdrop.toolTip = "Add an export backdrop"
         menu.addItem(backdrop)
+        menu.addItem(.separator())
+        let shortcuts = NSMenuItem(title: "Keyboard Shortcuts", action: #selector(showShortcuts), keyEquivalent: "")
+        shortcuts.target = self
+        shortcuts.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: shortcuts.title)
+        shortcuts.toolTip = "Show editor shortcuts (?)"
+        menu.addItem(shortcuts)
         menu.popUp(positioning: nil, at: CGPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 
@@ -479,43 +412,23 @@ final class EditorToolbarController: NSViewController {
     @objc private func toggleRecognizedText() { emit(.toggleRecognizedText) }
     @objc private func showBackdrop() { emit(.showBackdrop) }
     @objc private func showSmartRedact() { emit(.smartRedact) }
+    @objc private func showShortcuts() { emit(.showShortcuts) }
 
-    @objc private func styleChanged() {
-        style.color = RGBAColor(colorWell.color)
-        style.strokeWidth = widthSlider.doubleValue
-        style.counterFontSize = counterFontSlider.doubleValue
-        updateStyleLabels()
-        emit(.changeStyle(style))
+    @objc private func colorWellChanged() {
+        color = RGBAColor(colorWell.color)
+        updateColorLabel()
+        emit(.changeColor(color))
     }
+
+    /// The anchor for popovers that belong to the "More" menu.
+    var moreToolsAnchor: NSView? { moreToolsButton }
 
     @objc private func copyColorHex() {
         emit(.copyColorHex(hexString(for: colorWell.color)))
     }
 
-    private var isCounterSizeContext: Bool {
-        activeTool == .counter || (activeTool == .select && selectedAnnotationKind == .counter)
-    }
-
-    private func updateStyleLabels() {
+    private func updateColorLabel() {
         colorLabel.stringValue = hexString(for: colorWell.color)
-        let metricName: String
-        if isCounterSizeContext {
-            widthLabel.stringValue = "\(Int(counterFontSlider.doubleValue.rounded())) pt"
-            metricName = "Number size"
-        } else {
-            widthLabel.stringValue = "\(Int(widthSlider.doubleValue.rounded())) pt"
-            metricName = "Stroke width"
-        }
-        widthCaption.stringValue = metricName
-        widthLabel.toolTip = metricName
-        styleMetricGroup?.toolTip = metricName
-        styleMetricGroup?.setAccessibilityLabel(metricName)
-        styleMetricGroup?.setAccessibilityHelp("Click to change \(metricName.lowercased())")
-        for (tool, button) in toolButtons {
-            let hint = toolHint(for: tool)
-            button.toolTip = hint
-            button.setAccessibilityHelp(hint)
-        }
     }
 
     private func updateImageSizeLabel() {
@@ -529,14 +442,6 @@ final class EditorToolbarController: NSViewController {
         }
         imageSizeLabel.toolTip = "Resize screenshot"
         imageSizeLabel.setAccessibilityLabel("Image size \(imageSizeLabel.stringValue). Click to resize.")
-    }
-
-    private func toolHint(for tool: EditorTool) -> String {
-        if tool == .counter {
-            return "\(tool.hint) • Number: \(Int(counterFontSlider.doubleValue.rounded())) pt"
-        }
-        guard tool.usesStrokeWidth else { return tool.hint }
-        return "\(tool.hint) • Stroke: \(Int(widthSlider.doubleValue.rounded())) pt"
     }
 
     private var annotationPaletteColors: [NSColor] {

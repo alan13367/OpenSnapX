@@ -149,6 +149,31 @@ struct RichTextDocument: Codable, Hashable, Sendable {
     var runs: [RichTextRun]
 }
 
+enum StrokePattern: String, Codable, CaseIterable, Sendable {
+    case solid
+    case dashed
+    case dotted
+}
+
+/// Whole-annotation treatment that keeps text legible on busy screenshots.
+enum TextEffect: String, Codable, CaseIterable, Sendable {
+    case none
+    /// Contrasting outline around every glyph.
+    case outline
+    /// Soft drop shadow.
+    case shadow
+    /// Rounded, contrasting box behind the whole text block.
+    case pill
+}
+
+/// How a text annotation's width is decided.
+enum TextSizing: String, Codable, Sendable {
+    /// Grows with the longest line; never wraps.
+    case autoWidth
+    /// Wraps at the stored frame width.
+    case fixedWidth
+}
+
 struct AnnotationStyle: Codable, Hashable, Sendable {
     var strokeColor: RGBAColor = .red
     var fillColor: RGBAColor?
@@ -156,6 +181,32 @@ struct AnnotationStyle: Codable, Hashable, Sendable {
     var opacity: Double = 1
     var fontSize: Double = 24
     var arrowHead: ArrowHeadStyle = .end
+    var strokePattern: StrokePattern = .solid
+    var roundedCorners = false
+    var textEffect: TextEffect = .none
+}
+
+extension AnnotationStyle {
+    private enum CodingKeys: String, CodingKey {
+        case strokeColor, fillColor, lineWidth, opacity, fontSize, arrowHead
+        case strokePattern, roundedCorners, textEffect
+    }
+
+    /// Fields added after schema 1 are optional on disk so older history
+    /// packages keep decoding.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = AnnotationStyle()
+        strokeColor = try container.decode(RGBAColor.self, forKey: .strokeColor)
+        fillColor = try container.decodeIfPresent(RGBAColor.self, forKey: .fillColor)
+        lineWidth = try container.decode(Double.self, forKey: .lineWidth)
+        opacity = try container.decode(Double.self, forKey: .opacity)
+        fontSize = try container.decode(Double.self, forKey: .fontSize)
+        arrowHead = try container.decode(ArrowHeadStyle.self, forKey: .arrowHead)
+        strokePattern = try container.decodeIfPresent(StrokePattern.self, forKey: .strokePattern) ?? defaults.strokePattern
+        roundedCorners = try container.decodeIfPresent(Bool.self, forKey: .roundedCorners) ?? defaults.roundedCorners
+        textEffect = try container.decodeIfPresent(TextEffect.self, forKey: .textEffect) ?? defaults.textEffect
+    }
 }
 
 struct Annotation: Codable, Identifiable, Hashable, Sendable {
@@ -167,6 +218,8 @@ struct Annotation: Codable, Identifiable, Hashable, Sendable {
     var richText: RichTextDocument?
     var counter: Int?
     var style = AnnotationStyle()
+    /// Text only; `nil` (older packages) behaves like `.fixedWidth`.
+    var textSizing: TextSizing?
 }
 
 enum BackdropAspect: String, Codable, CaseIterable, Sendable {

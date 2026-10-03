@@ -31,6 +31,24 @@ enum ImageCodec {
         return data as Data
     }
 
+    /// Uncompressed TIFF for pasteboard consumers that read only `public.tiff`,
+    /// mirroring what `screencapture -c` publishes next to PNG.
+    static func tiffData(from image: CGImage, dpi: Double? = nil) throws -> Data {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil) else {
+            throw OpenSnapXError.captureFailed("Could not create an image encoder.")
+        }
+        CGImageDestinationAddImage(
+            destination,
+            image,
+            encodingProperties(format: .png, quality: 1, dpi: dpi) as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else {
+            throw OpenSnapXError.captureFailed("Could not encode the image.")
+        }
+        return data as Data
+    }
+
     static func write(
         _ image: CGImage,
         to url: URL,
@@ -80,14 +98,13 @@ enum ImageCodec {
         let width = Int(pixelSize.width.rounded())
         let height = Int(pixelSize.height.rounded())
         guard width != image.width || height != image.height else { return image }
-        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
+        guard let context = CGContext(
                 data: nil,
                 width: width,
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
-                space: colorSpace,
+                space: bitmapColorSpace(for: image),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
             throw OpenSnapXError.captureFailed("Could not resize the image.")
@@ -113,6 +130,100 @@ enum ImageCodec {
             height: max(1, Int((Double(image.height) * scale).rounded()))
         )
         return try resized(image, to: size)
+    }
+
+    /// The image's own color space when a bitmap context can render into it
+    /// (captures carry the display's ICC profile), otherwise sRGB.
+    static func bitmapColorSpace(for image: CGImage) -> CGColorSpace {
+        if let colorSpace = image.colorSpace,
+           colorSpace.model == .rgb,
+           colorSpace.supportsOutput {
+            return colorSpace
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB)!
+    }
+
+    /// Crops `rect` (top-left pixel origin) into newly allocated pixels.
+    ///
+    /// `CGImage.cropping(to:)` returns a view that keeps the *whole* parent
+    /// image alive. For a capture cut from a frozen display that would retain
+    /// the full-screen buffer — including every unselected pixel — for as long
+    /// as the capture lives. The copy is a 1:1 draw into the image's own color
+    /// space, so pixels and ICC profile are preserved.
+    static func detachedCrop(of image: CGImage, to rect: CGRect) -> CGImage? {
+        guard let view = image.cropping(to: rect) else { return nil }
+        return detachedCopy(of: view)
+    }
+
+    /// An independently backed copy of `image` with identical size and color space.
+    static func detachedCopy(of image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let isWide = image.bitsPerComponent > 8
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: isWide ? 16 : 8,
+            bytesPerRow: 0,
+            space: bitmapColorSpace(for: image),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                | (isWide ? CGBitmapInfo.byteOrder16Little.rawValue : 0)
+        ) else { return nil }
+        context.interpolationQuality = .none
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
+
+    /// Pixel bounds (top-left origin, as used by `CGImage.cropping(to:)`) of
+    /// every pixel with non-zero alpha, or `nil` when the image is fully clear.
+    static func visibleBounds(of image: CGImage) -> CGRect? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0,
+              let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+              ) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let data = context.data else { return nil }
+        let bytesPerRow = context.bytesPerRow
+        let alpha = data.assumingMemoryBound(to: UInt8.self)
+
+        func rowIsClear(_ y: Int) -> Bool {
+            let row = alpha + y * bytesPerRow
+            for x in 0..<width where row[x] != 0 { return false }
+            return true
+        }
+        func columnIsClear(_ x: Int, rows: ClosedRange<Int>) -> Bool {
+            for y in rows where alpha[y * bytesPerRow + x] != 0 { return false }
+            return true
+        }
+
+        guard let top = (0..<height).first(where: { !rowIsClear($0) }),
+              let bottom = (0..<height).reversed().first(where: { !rowIsClear($0) }) else { return nil }
+        let rows = top...bottom
+        let left = (0..<width).first { !columnIsClear($0, rows: rows) } ?? 0
+        let right = (0..<width).reversed().first { !columnIsClear($0, rows: rows) } ?? width - 1
+        return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
+    }
+
+    /// Crops fully transparent margins without resampling. Returns the image
+    /// unchanged when it has no such margins or is entirely transparent.
+    static func trimmingTransparentEdges(of image: CGImage) -> CGImage {
+        guard image.alphaInfo != .none,
+              image.alphaInfo != .noneSkipFirst,
+              image.alphaInfo != .noneSkipLast,
+              let bounds = visibleBounds(of: image),
+              bounds.size != CGSize(width: image.width, height: image.height) else { return image }
+        return image.cropping(to: bounds) ?? image
     }
 
     private static func encodingProperties(

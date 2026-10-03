@@ -200,6 +200,75 @@ final class ImageRendererTests: XCTestCase {
         XCTAssertEqual(decoded.colorSpace?.name, CGColorSpace.displayP3)
     }
 
+    func testTIFFEncodingKeepsPixelsDPIAndColorProfile() throws {
+        let image = try solidImage(
+            width: 80,
+            height: 60,
+            colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!
+        )
+        let data = try ImageCodec.tiffData(from: image, dpi: 144)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(data as CFData, nil))
+        let properties = try XCTUnwrap(
+            CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        )
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.tiff.identifier)
+        XCTAssertEqual((properties[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue, 144)
+        XCTAssertEqual(decoded.width, 80)
+        XCTAssertEqual(decoded.height, 60)
+        XCTAssertEqual(decoded.colorSpace?.name, CGColorSpace.displayP3)
+    }
+
+    func testTrimmingTransparentEdgesCropsShadowMarginWithoutResampling() throws {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 100, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        // Faint "shadow" pixels extend the visible area beyond the opaque window.
+        context.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.05))
+        context.fill(CGRect(x: 6, y: 2, width: 70, height: 50))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 10, y: 5, width: 60, height: 40))
+        let padded = try XCTUnwrap(context.makeImage())
+
+        let trimmed = ImageCodec.trimmingTransparentEdges(of: padded)
+
+        // Bottom-left (6, 2, 70×50) in a 100×80 canvas is top-left (6, 28).
+        XCTAssertEqual(ImageCodec.visibleBounds(of: padded), CGRect(x: 6, y: 28, width: 70, height: 50))
+        XCTAssertEqual(trimmed.width, 70)
+        XCTAssertEqual(trimmed.height, 50)
+        let window = try XCTUnwrap(NSBitmapImageRep(cgImage: trimmed).colorAt(x: 4, y: 7))
+        XCTAssertEqual(window.alphaComponent, 1, accuracy: 0.001)
+        XCTAssertEqual(window.redComponent, 1, accuracy: 0.01)
+    }
+
+    func testTrimmingLeavesOpaqueAndFullyClearImagesUntouched() throws {
+        let opaque = try solidImage(width: 40, height: 30)
+        XCTAssertTrue(ImageCodec.trimmingTransparentEdges(of: opaque) === opaque)
+
+        let clear = try solidImage(width: 40, height: 30, color: CGColor(gray: 0, alpha: 0))
+        XCTAssertNil(ImageCodec.visibleBounds(of: clear))
+        XCTAssertTrue(ImageCodec.trimmingTransparentEdges(of: clear) === clear)
+    }
+
+    func testBitmapColorSpaceKeepsRenderableRGBProfiles() throws {
+        let wide = try solidImage(
+            width: 4,
+            height: 4,
+            colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!
+        )
+        XCTAssertEqual(ImageCodec.bitmapColorSpace(for: wide).name, CGColorSpace.displayP3)
+
+        let gray = try XCTUnwrap(CGContext(
+            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        )?.makeImage())
+        XCTAssertEqual(ImageCodec.bitmapColorSpace(for: gray).name, CGColorSpace.sRGB)
+    }
+
     @MainActor
     func testExportFilenamesUseConsistentPreferredExtensions() {
         let service = ExportService()

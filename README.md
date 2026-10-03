@@ -11,13 +11,17 @@ OpenSnapX is a native, local-first screenshot and annotation utility for macOS. 
 ## What works
 
 - Area, window, display, scrolling, and text capture
-- Multi-display overlays with dimensions, keyboard adjustment, and window snapping
+- Multi-display overlays with a frozen screen (optional), pixel magnifier, dimensions, keyboard adjustment, and window snapping
 - ScreenCaptureKit still capture with on-device Vision OCR
 - Configurable post-capture actions for opening the editor, copying immediately, or keeping image captures in History
 - Editable OCR review before copying text, with Capture Text images processed in memory and never retained
 - Clipboard, PNG/JPEG Save and Share with default format/quality settings plus per-save format overrides
 - Seven-day local editable image history with automatic cleanup, storage visibility, explicit clearing, and an off mode for new captures
 - Non-destructive arrows, lines, shapes, text, pen, highlight, counters, blur, pixelate, solid redaction, and crop
+- A floating style bar next to the selection: colors, stroke width presets, dashed/dotted lines, arrowheads, fills, rounded corners, step-number size and renumbering, and blur/pixelate/redact switching; styles are remembered per tool
+- Rich text with a searchable font picker (recent fonts first), auto-growing text boxes, corner-drag scaling, highlight, and outline, shadow, or pill styles for legibility
+- Crop with a dimmed preview, live pixel size, and 1:1, 4:3, 16:9, or original aspect locks
+- Multi-select (Shift-click or drag a marquee), Shift/Option drawing constraints, layer ordering, copy/paste style, a right-click menu, single-key tool shortcuts, and a built-in shortcut guide (`?`)
 - Smart Redact review for on-device detection of sensitive text and faces, with optional Apple Intelligence classification on supported Macs
 - One-click Enhance Screenshot recommendations for conservative border trimming and adaptive presentation backdrops
 - Undo/redo, zoom, non-destructive image resizing, annotation movement/duplication, pinned images, and focused backdrop styling

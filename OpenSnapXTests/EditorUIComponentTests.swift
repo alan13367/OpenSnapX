@@ -447,7 +447,6 @@ private final class TextFormattingTargetSpy: EditorTextFormattingTarget {
     func toggleTextUnderline() {}
     func toggleTextStrikethrough() {}
     func setTextForegroundColor(_ color: NSColor) {}
-    func toggleTextBackground() {}
-    func setTextBackgroundColor(_ color: NSColor) {}
+    func setTextBackgroundColor(_ color: NSColor?) {}
     func setTextAlignment(_ alignment: RichTextAlignment) {}
 }

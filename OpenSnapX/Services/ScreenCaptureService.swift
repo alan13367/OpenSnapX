@@ -70,6 +70,17 @@ protocol WindowCaptureService: Sendable {
 protocol CaptureService: Sendable {
     func capture(_ request: CaptureRequest) async throws -> CaptureResult
     func availableWindows() async throws -> [WindowCandidate]
+    /// Captures every display at native resolution (own windows excluded) so a
+    /// selection can be made against a frozen desktop. See `DesktopSnapshot`.
+    func captureDesktopSnapshot(includeCursor: Bool) async throws -> DesktopSnapshot
+    /// Crops a selection (AppKit global screen coordinates) out of a snapshot.
+    func crop(_ snapshot: DesktopSnapshot, to screenRect: CGRect, mode: CaptureMode) throws -> CaptureResult
+}
+
+extension CaptureService {
+    func crop(_ snapshot: DesktopSnapshot, to screenRect: CGRect, mode: CaptureMode) throws -> CaptureResult {
+        try snapshot.crop(screenRect, mode: mode)
+    }
 }
 
 final class ScreenCaptureService: CaptureService, WindowCaptureService, @unchecked Sendable {
@@ -84,21 +95,18 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
         }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let ownBundleID = Bundle.main.bundleIdentifier
-        let ownWindowIDs = Set(content.windows.compactMap { window -> CGWindowID? in
-            window.owningApplication?.bundleIdentifier == ownBundleID ? window.windowID : nil
-        })
-        let excludedWindows = content.windows.filter { ownWindowIDs.contains($0.windowID) }
+        let excludedWindows = Self.ownWindows(in: content)
 
         if (request.mode == .region || request.mode == .text),
            let screenSelection = request.screenSelection?.cgRect {
-            return try await captureDesktopRegion(
-                screenSelection,
-                mode: request.mode,
+            // Live path (freeze off): capture just the displays under the selection now.
+            let snapshot = try await snapshot(
+                of: screenSelection.standardized.integral,
                 includeCursor: request.includeCursor,
                 content: content,
                 excludedWindows: excludedWindows
             )
+            return try snapshot.crop(screenSelection, mode: request.mode)
         }
 
         switch request.mode {
@@ -140,7 +148,8 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
             guard cropRect.width > 0,
                   cropRect.height > 0,
                   imageBounds.contains(cropRect),
-                  let cropped = fullImage.cropping(to: cropRect) else {
+                  // Detached: a cropping view would retain the full display capture.
+                  let cropped = ImageCodec.detachedCrop(of: fullImage, to: cropRect) else {
                 throw OpenSnapXError.captureFailed("The selected area is outside the display.")
             }
             return CaptureResult(
@@ -156,13 +165,30 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
         try await discoverWindows(includeOffscreenWindows: false)
     }
 
-    private func captureDesktopRegion(
-        _ screenRect: CGRect,
-        mode: CaptureMode,
+    func captureDesktopSnapshot(includeCursor: Bool) async throws -> DesktopSnapshot {
+        guard CGPreflightScreenCaptureAccess() else { throw OpenSnapXError.permissionDenied }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        return try await snapshot(
+            of: nil,
+            includeCursor: includeCursor,
+            content: content,
+            excludedWindows: Self.ownWindows(in: content)
+        )
+    }
+
+    private static func ownWindows(in content: SCShareableContent) -> [SCWindow] {
+        let ownBundleID = Bundle.main.bundleIdentifier
+        return content.windows.filter { $0.owningApplication?.bundleIdentifier == ownBundleID }
+    }
+
+    /// Captures displays at native resolution. `intersecting` limits the capture to
+    /// displays that overlap a screen rect (live selections); `nil` captures all.
+    private func snapshot(
+        of intersecting: CGRect?,
         includeCursor: Bool,
         content: SCShareableContent,
         excludedWindows: [SCWindow]
-    ) async throws -> CaptureResult {
+    ) async throws -> DesktopSnapshot {
         let screenDescriptors = await MainActor.run {
             NSScreen.screens.compactMap { screen -> DisplayGeometry.ScreenDescriptor? in
                 guard let displayID = DisplayGeometry.displayID(for: screen) else { return nil }
@@ -174,10 +200,14 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
             }
         }
 
-        var filters: [UInt32: SCContentFilter] = [:]
-        var captureSizes: [UInt32: CGSize] = [:]
-        var effectiveDescriptors: [DisplayGeometry.ScreenDescriptor] = []
-        for descriptor in screenDescriptors where descriptor.frame.intersects(screenRect) {
+        struct Job: @unchecked Sendable {
+            let descriptor: DisplayGeometry.ScreenDescriptor
+            let filter: SCContentFilter
+            let configuration: SCStreamConfiguration
+        }
+        var jobs: [Job] = []
+        for descriptor in screenDescriptors {
+            if let intersecting, !descriptor.frame.intersects(intersecting) { continue }
             guard let display = content.displays.first(where: { $0.displayID == descriptor.displayID }) else {
                 continue
             }
@@ -185,86 +215,51 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
             let scale = filter.pointPixelScale > 0
                 ? max(1, CGFloat(filter.pointPixelScale))
                 : max(1, descriptor.scale)
-            filters[descriptor.displayID] = filter
-            captureSizes[descriptor.displayID] = capturePixelSize(
+            let captureSize = capturePixelSize(
                 for: filter,
                 fallbackPointSize: CGSize(width: display.width, height: display.height),
                 fallbackScale: descriptor.scale
             )
-            effectiveDescriptors.append(DisplayGeometry.ScreenDescriptor(
-                displayID: descriptor.displayID,
-                frame: descriptor.frame,
-                scale: scale
+            jobs.append(Job(
+                descriptor: DisplayGeometry.ScreenDescriptor(
+                    displayID: descriptor.displayID,
+                    frame: descriptor.frame,
+                    scale: scale
+                ),
+                filter: filter,
+                configuration: makeConfiguration(
+                    width: max(1, Int(captureSize.width)),
+                    height: max(1, Int(captureSize.height)),
+                    includeCursor: includeCursor
+                )
             ))
         }
-
-        guard let layout = DisplayGeometry.regionLayout(
-            for: screenRect,
-            screens: effectiveDescriptors
-        ) else {
+        guard !jobs.isEmpty else {
             throw OpenSnapXError.captureFailed("The selected area does not intersect a display.")
         }
 
-        var displayImages: [UInt32: CGImage] = [:]
-        for slice in layout.slices {
-            guard let filter = filters[slice.displayID],
-                  let captureSize = captureSizes[slice.displayID] else { continue }
-            let configuration = makeConfiguration(
-                width: max(1, Int(captureSize.width)),
-                height: max(1, Int(captureSize.height)),
-                includeCursor: includeCursor
-            )
-            displayImages[slice.displayID] = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: configuration
-            )
+        // Displays are captured concurrently so freezing a multi-display desktop
+        // does not take N times as long (and the displays stay closer in time).
+        let frames = try await withThrowingTaskGroup(of: FrozenDisplayFrame.self) { group in
+            for job in jobs {
+                group.addTask {
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: job.filter,
+                        configuration: job.configuration
+                    )
+                    return FrozenDisplayFrame(
+                        displayID: job.descriptor.displayID,
+                        frame: job.descriptor.frame,
+                        scale: job.descriptor.scale,
+                        image: image
+                    )
+                }
+            }
+            var result: [FrozenDisplayFrame] = []
+            for try await frame in group { result.append(frame) }
+            return result
         }
-
-        let width = max(1, Int(layout.pixelSize.width))
-        let height = max(1, Int(layout.pixelSize.height))
-        let colorSpace = displayImages.values.first?.colorSpace
-            ?? CGColorSpace(name: CGColorSpace.displayP3)
-            ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            throw OpenSnapXError.captureFailed("Could not create the multi-display capture canvas.")
-        }
-
-        context.setFillColor(CGColor(gray: 0, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.interpolationQuality = .high
-        var drewSlice = false
-        for slice in layout.slices {
-            guard let displayImage = displayImages[slice.displayID] else { continue }
-            let imageBounds = CGRect(
-                x: 0,
-                y: 0,
-                width: displayImage.width,
-                height: displayImage.height
-            )
-            let cropRect = slice.sourcePixelRect.standardized.integral.intersection(imageBounds)
-            guard cropRect.width > 0,
-                  cropRect.height > 0,
-                  let cropped = displayImage.cropping(to: cropRect) else { continue }
-            context.draw(cropped, in: slice.destinationPixelRect)
-            drewSlice = true
-        }
-        guard drewSlice, let image = context.makeImage() else {
-            throw OpenSnapXError.captureFailed("Could not finish the multi-display capture.")
-        }
-        return CaptureResult(
-            image: image,
-            mode: mode,
-            displayScale: Double(layout.scale),
-            sourceRect: CanvasRect(CGRect(origin: .zero, size: layout.pixelSize))
-        )
+        return DesktopSnapshot(frames: frames, includesCursor: includeCursor)
     }
 
     func windowCatalog(includeOffscreenWindows: Bool) async throws -> WindowCatalog {
@@ -326,15 +321,20 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
             fallbackPointSize: window.frame.size,
             fallbackScale: fallbackScale
         )
+        // ScreenCaptureKit fits the window *and its shadow* into the configured
+        // size. Sizing the output to the bare window shrinks it to ~87–94%,
+        // blurring text, so leave room for the shadow and trim it afterwards.
+        let shadowPadding = Int((Self.windowShadowPadding * windowScale).rounded(.up))
         let configuration = makeConfiguration(
-            width: max(1, Int(captureSize.width)),
-            height: max(1, Int(captureSize.height)),
+            width: max(1, Int(captureSize.width)) + shadowPadding * 2,
+            height: max(1, Int(captureSize.height)) + shadowPadding * 2,
             includeCursor: includeCursor
         )
-        let image = try await SCScreenshotManager.captureImage(
+        let paddedImage = try await SCScreenshotManager.captureImage(
             contentFilter: filter,
             configuration: configuration
         )
+        let image = ImageCodec.trimmingTransparentEdges(of: paddedImage)
         let primaryDisplayTop = await MainActor.run { NSScreen.screens.first?.frame.maxY ?? 0 }
         return WindowCapture(
             result: CaptureResult(image: image, mode: .window, displayScale: windowScale),
@@ -421,6 +421,10 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
         return DisplayGeometry.pixelSize(from: pointSize, scale: scale)
     }
 
+    /// Points reserved on every side of a window capture for the system shadow.
+    /// Focused windows need ~56 pt horizontally and ~74 pt below.
+    private static let windowShadowPadding: Double = 100
+
     private func makeConfiguration(width: Int, height: Int, includeCursor: Bool) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = width
@@ -431,7 +435,9 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
         configuration.captureResolution = .best
         configuration.scalesToFit = false
         configuration.preservesAspectRatio = true
-        configuration.colorSpaceName = CGColorSpace.displayP3
+        // Leave colorSpaceName unset so pixels keep the display's own profile,
+        // matching `screencapture`; forcing Display P3 converted (and clipped)
+        // colors on wide-gamut external displays.
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         return configuration
     }
