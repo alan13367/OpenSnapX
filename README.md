@@ -6,7 +6,7 @@
 
 OpenSnapX is a native, local-first screenshot and annotation utility for macOS. It is built with Swift 6 and AppKit—no Electron, Qt, accounts, telemetry, or cloud service.
 
-> **Work in progress.** OpenSnapX is not fully functional yet. Build it locally, expect incomplete features and rough edges, and please report reproducible bugs.
+> Version 1.0.0 is available as a [source release](https://github.com/alan13367/OpenSnapX/releases/tag/v1.0.0). Build it locally using the instructions below. No signed or notarized app download is included.
 
 ## What works
 

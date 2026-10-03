@@ -681,7 +681,7 @@ final class AppCoordinator: NSObject {
     @objc private func showAbout() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "OpenSnapX",
-            .applicationVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+            .applicationVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
             .credits: NSAttributedString(string: "Native, private, and open source. Licensed under GPLv3.")
         ])
         NSApp.activate(ignoringOtherApps: true)

@@ -117,7 +117,7 @@ actor MCPClientSession {
         initialized = false
         var serverInfo: [String: JSONValue] = [
             "name": .string("opensnapx-local-ocr"),
-            "version": .string(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")
+            "version": .string(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0")
         ]
         if version != "2025-03-26" {
             serverInfo["title"] = .string("OpenSnapX Local Window OCR")
