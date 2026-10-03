@@ -12,6 +12,7 @@ final class OnboardingWindowController: NSWindowController {
 
     private let permissionStatus = NSTextField(labelWithString: "")
     private let mcpEnabled = NSButton(checkboxWithTitle: "Enable local MCP for AI agents", target: nil, action: nil)
+    private let smartRedactAI = NSButton(checkboxWithTitle: "Use Apple Intelligence for Smart Redact", target: nil, action: nil)
     private let installSkillButton = NSButton(title: "Install Agent Skill…", target: nil, action: nil)
     private let appleShortcutGuideDetail = NSTextField(wrappingLabelWithString: "")
     private var shortcutStatusLabels: [ShortcutAction: NSTextField] = [:]
@@ -60,6 +61,7 @@ final class OnboardingWindowController: NSWindowController {
         NSApp.activate(ignoringOtherApps: true)
         refreshPermissionStatus()
         updateMCPEnabled(settings.mcpEnabled)
+        smartRedactAI.state = settings.smartRedactAppleIntelligenceEnabled ? .on : .off
         startPermissionPolling()
         refreshShortcutStatuses(registerShortcuts())
     }
@@ -88,10 +90,11 @@ final class OnboardingWindowController: NSWindowController {
         headerLabels.trailingAnchor.constraint(equalTo: header.trailingAnchor).isActive = true
 
         let permissionSection = makePermissionSection()
+        let smartRedactSection = makeSmartRedactSection()
         let mcpSection = makeMCPSection()
         let shortcutSection = makeShortcutSection()
 
-        for view in [header, permissionSection, mcpSection, shortcutSection] {
+        for view in [header, permissionSection, smartRedactSection, mcpSection, shortcutSection] {
             view.setContentHuggingPriority(.required, for: .vertical)
             view.setContentCompressionResistancePriority(.required, for: .vertical)
         }
@@ -100,6 +103,8 @@ final class OnboardingWindowController: NSWindowController {
             header,
             separator(),
             permissionSection,
+            separator(),
+            smartRedactSection,
             separator(),
             mcpSection,
             separator(),
@@ -168,6 +173,33 @@ final class OnboardingWindowController: NSWindowController {
         let buttons = horizontalStack([spacer, open, request], spacing: 8)
 
         return verticalStack([heading, buttons], spacing: 10)
+    }
+
+    private func makeSmartRedactSection() -> NSView {
+        let title = NSTextField(labelWithString: "Smart Redact")
+        title.font = .systemFont(ofSize: 16, weight: .semibold)
+        let detail = NSTextField(wrappingLabelWithString: "On-device Vision finds faces and sensitive text. Optionally allow Apple Intelligence on macOS 26+ for extra suggestions. Nothing leaves this Mac. You can change this later in Settings.")
+        detail.font = .systemFont(ofSize: 11)
+        detail.textColor = .secondaryLabelColor
+        detail.maximumNumberOfLines = 3
+        let labels = verticalStack([title, detail], spacing: 3)
+        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let heading = horizontalStack([
+            symbolView("eye.slash", size: 17, color: .systemOrange),
+            labels
+        ], spacing: 10)
+        heading.alignment = .top
+        labels.trailingAnchor.constraint(equalTo: heading.trailingAnchor).isActive = true
+
+        smartRedactAI.target = self
+        smartRedactAI.action = #selector(smartRedactAIChanged)
+        smartRedactAI.font = .systemFont(ofSize: 13)
+        smartRedactAI.toolTip = "When available on macOS 26 or later, Smart Redact may use Apple's on-device Foundation Model. Recognized text stays on this Mac."
+        smartRedactAI.setAccessibilityHelp(smartRedactAI.toolTip)
+        let controls = horizontalStack([smartRedactAI], spacing: 10)
+        controls.edgeInsets = NSEdgeInsets(top: 2, left: 34, bottom: 0, right: 0)
+
+        return verticalStack([heading, controls], spacing: 8)
     }
 
     private func makeMCPSection() -> NSView {
@@ -381,6 +413,10 @@ final class OnboardingWindowController: NSWindowController {
 
     @objc private func mcpEnabledChanged() {
         setMCPEnabled(mcpEnabled.state == .on)
+    }
+
+    @objc private func smartRedactAIChanged() {
+        settings.smartRedactAppleIntelligenceEnabled = smartRedactAI.state == .on
     }
 
     @objc private func installSkill() {

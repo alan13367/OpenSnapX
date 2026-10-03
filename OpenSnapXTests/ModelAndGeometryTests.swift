@@ -462,4 +462,20 @@ final class ModelAndGeometryTests: XCTestCase {
         XCTAssertNil(decoded.resize)
         XCTAssertEqual(decoded.outputPixelSize, CGSize(width: 800, height: 600))
     }
+
+    func testTranslatedClampedKeepsPastedAnnotationOnCanvas() {
+        let bounds = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let annotation = Annotation(
+            kind: .rectangle,
+            frame: CanvasRect(CGRect(x: 190, y: 190, width: 20, height: 20))
+        )
+        let clamped = AnnotationCanvasGeometry.translatedClamped(
+            annotation,
+            by: CGPoint(x: 12, y: 12),
+            in: bounds
+        )
+        XCTAssertTrue(bounds.contains(clamped.frame.cgRect) || bounds.intersects(clamped.frame.cgRect))
+        XCTAssertLessThanOrEqual(clamped.frame.cgRect.maxX, bounds.maxX + 0.5)
+        XCTAssertLessThanOrEqual(clamped.frame.cgRect.maxY, bounds.maxY + 0.5)
+    }
 }

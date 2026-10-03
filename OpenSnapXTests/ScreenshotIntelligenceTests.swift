@@ -169,6 +169,21 @@ final class ScreenshotIntelligenceTests: XCTestCase {
         XCTAssertTrue((14...32).contains(first.shadowRadius))
     }
 
+    func testEnhancementSuggestionSelectsBackdropByTrimState() {
+        var cropped = BackdropConfiguration()
+        cropped.padding = 32
+        var uncropped = BackdropConfiguration()
+        uncropped.padding = 64
+        let suggestion = ScreenshotEnhancementSuggestion(
+            cropFrame: CanvasRect(CGRect(x: 0, y: 0, width: 100, height: 80)),
+            backdrop: cropped,
+            uncroppedBackdrop: uncropped
+        )
+
+        XCTAssertEqual(suggestion.backdrop(trimBorders: true).padding, 32)
+        XCTAssertEqual(suggestion.backdrop(trimBorders: false).padding, 64)
+    }
+
     #if canImport(FoundationModels)
     @available(macOS 26.0, *)
     func testFoundationModelFindingsRejectInvalidRangesAndCategories() {

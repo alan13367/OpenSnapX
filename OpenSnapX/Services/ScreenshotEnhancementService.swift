@@ -44,9 +44,11 @@ struct LocalScreenshotEnhancementService: ScreenshotEnhancementService {
                 canvasSize: canvasSize,
                 protectedFrames: protectedFrames
             )
+            let croppedSize = crop?.size ?? canvasSize
             return ScreenshotEnhancementSuggestion(
                 cropFrame: crop.map(CanvasRect.init),
-                backdrop: Self.adaptiveBackdrop(buffer: palette, canvasSize: crop?.size ?? canvasSize)
+                backdrop: Self.adaptiveBackdrop(buffer: palette, canvasSize: croppedSize),
+                uncroppedBackdrop: Self.adaptiveBackdrop(buffer: palette, canvasSize: canvasSize)
             )
         }.value
     }

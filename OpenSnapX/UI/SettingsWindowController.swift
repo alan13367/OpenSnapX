@@ -25,6 +25,11 @@ final class SettingsWindowController: NSWindowController {
     private let jpegQualityLabel = NSTextField(labelWithString: "90%")
     private let mcpEnabled = NSButton(checkboxWithTitle: "Enable local MCP for AI agents", target: nil, action: nil)
     private let mcpStatus = NSTextField(labelWithString: "Off")
+    private let smartRedactAppleIntelligence = NSButton(
+        checkboxWithTitle: "Use Apple Intelligence for Smart Redact suggestions",
+        target: nil,
+        action: nil
+    )
     private var shortcutRecorders: [ShortcutAction: ShortcutRecorderControl] = [:]
     private var shortcutStatusLabels: [ShortcutAction: NSTextField] = [:]
     private var postCaptureActionPopUps: [CaptureMode: NSPopUpButton] = [:]
@@ -127,11 +132,12 @@ final class SettingsWindowController: NSWindowController {
         )
         let captureSection = makeCaptureSection()
         let exportSection = makeExportSection()
+        let smartRedactSection = makeSmartRedactSection()
         let mcpSection = makeMCPSection()
         let shortcutSection = makeShortcutSection()
         let footer = makeFooter()
 
-        let views = [header, captureSection, exportSection, mcpSection, shortcutSection, footer]
+        let views = [header, captureSection, exportSection, smartRedactSection, mcpSection, shortcutSection, footer]
         for view in views {
             view.setContentHuggingPriority(.required, for: .vertical)
             view.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -142,6 +148,8 @@ final class SettingsWindowController: NSWindowController {
             captureSection,
             separator(),
             exportSection,
+            separator(),
+            smartRedactSection,
             separator(),
             mcpSection,
             separator(),
@@ -226,8 +234,13 @@ final class SettingsWindowController: NSWindowController {
         )
         cursor.state = settings.includeCursor ? .on : .off
         captureSound.state = settings.captureSoundEnabled ? .on : .off
-        launch.state = settings.launchAtLogin ? .on : .off
+        // SMAppService is the source of truth; the stored bool can drift if the
+        // user toggles Login Items in System Settings. Reconcile on every open.
+        let loginEnabled = SMAppService.mainApp.status == .enabled
+        if loginEnabled != settings.launchAtLogin { settings.launchAtLogin = loginEnabled }
+        launch.state = loginEnabled ? .on : .off
         mcpEnabled.state = settings.mcpEnabled ? .on : .off
+        smartRedactAppleIntelligence.state = settings.smartRedactAppleIntelligenceEnabled ? .on : .off
         exportFormat.addItems(withTitles: ExportFormat.allCases.map(\.displayName))
         exportFormat.selectItem(at: ExportFormat.allCases.firstIndex(of: settings.exportFormat) ?? 0)
         jpegQuality.doubleValue = settings.jpegQuality * 100
@@ -249,6 +262,8 @@ final class SettingsWindowController: NSWindowController {
         jpegQuality.isContinuous = true
         mcpEnabled.target = self
         mcpEnabled.action = #selector(mcpEnabledChanged)
+        smartRedactAppleIntelligence.target = self
+        smartRedactAppleIntelligence.action = #selector(smartRedactAppleIntelligenceChanged)
 
         retention.controlSize = .regular
         retention.widthAnchor.constraint(equalToConstant: 220).isActive = true
@@ -383,6 +398,21 @@ final class SettingsWindowController: NSWindowController {
         case .text: detail = "Copy OCR immediately or review and correct it first"
         }
         return preferenceRow(mode.displayName, detail: detail, control: popUp)
+    }
+
+    private func makeSmartRedactSection() -> NSView {
+        let heading = sectionHeading(
+            "Smart Redact",
+            detail: "Editor review that finds sensitive text and faces on this Mac. Turn off Apple Intelligence to keep Vision and pattern matching only.",
+            symbol: "eye.slash",
+            color: .systemOrange
+        )
+        smartRedactAppleIntelligence.font = .systemFont(ofSize: 13)
+        smartRedactAppleIntelligence.toolTip = "When available on macOS 26 or later, Smart Redact may use Apple's on-device Foundation Model for additional suggestions. Recognized text stays on this Mac."
+        smartRedactAppleIntelligence.setAccessibilityHelp(smartRedactAppleIntelligence.toolTip)
+        let row = horizontalStack([smartRedactAppleIntelligence], spacing: 10)
+        row.edgeInsets = NSEdgeInsets(top: 4, left: 34, bottom: 0, right: 0)
+        return verticalStack([heading, row], spacing: 8)
     }
 
     private func makeMCPSection() -> NSView {
@@ -701,6 +731,10 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func mcpEnabledChanged() {
         setMCPEnabled(mcpEnabled.state == .on)
+    }
+
+    @objc private func smartRedactAppleIntelligenceChanged() {
+        settings.smartRedactAppleIntelligenceEnabled = smartRedactAppleIntelligence.state == .on
     }
 
     @objc private func installSkill() {

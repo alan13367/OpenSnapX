@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import CoreGraphics
 import OSLog
+import ServiceManagement
 
 @MainActor
 final class HistoryPersistenceTracker {
@@ -53,8 +54,7 @@ final class AppCoordinator: NSObject {
     private var textReviewControllers: [UUID: TextReviewWindowController] = [:]
     private var scrollingController: ScrollingCaptureController?
     private var shortcutConflicts: [ShortcutAction] = []
-    private var colorNoticePanel: NSPanel?
-    private var colorNoticeTask: Task<Void, Never>?
+    private let noticePresenter = AppNoticePresenter()
     private var historyCleanupTask: Task<Void, Never>?
     private var historyClearTask: Task<Void, Error>?
     private let historyPersistenceTracker = HistoryPersistenceTracker()
@@ -63,6 +63,7 @@ final class AppCoordinator: NSObject {
 
     func start() {
         NSApp.setActivationPolicy(.accessory)
+        syncLaunchAtLoginStatus()
         configureStatusItem()
         mcpServer.onStatusChange = { [weak self] status in
             self?.mcpStatusDidChange(status)
@@ -82,6 +83,13 @@ final class AppCoordinator: NSObject {
         shortcutManager.unregisterAll()
     }
 
+    /// Reconcile the stored preference with `SMAppService` on launch so a change
+    /// made in System Settings → Login Items does not leave the checkbox stale.
+    private func syncLaunchAtLoginStatus() {
+        let enabled = SMAppService.mainApp.status == .enabled
+        if enabled != settings.launchAtLogin { settings.launchAtLogin = enabled }
+    }
+
     private func configureStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let icon = NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "OpenSnapX")?
@@ -95,7 +103,7 @@ final class AppCoordinator: NSObject {
     }
 
     private func rebuildMenu() async {
-        let recent = Array(await historyStore.list().prefix(5))
+        let recent = await historyStore.recent(limit: 5)
         rebuildMenuSynchronously(recent: recent)
     }
 
@@ -215,9 +223,9 @@ final class AppCoordinator: NSObject {
     @objc private func pickColor() {
         NSColorSampler().show { [weak self] color in
             Task { @MainActor [weak self] in
-                guard let self, let color, let hex = self.hexString(for: color) else { return }
+                guard let self, let color, let hex = AppNoticePresenter.hexString(for: color) else { return }
                 self.exportService.copyText(hex)
-                self.showColorNotice(color: color, hex: hex)
+                self.noticePresenter.showColorNotice(color: color, hex: hex)
             }
         }
     }
@@ -328,11 +336,11 @@ final class AppCoordinator: NSObject {
                 retainsCaptureInHistory: settings.isHistoryEnabled
             )
             if configuredAction == .keepInHistoryOnly, !settings.isHistoryEnabled {
-                showNotice("History is off — opened editor instead")
+                noticePresenter.showNotice("History is off — opened editor instead")
             }
         case .copyToClipboard:
             await exportService.copy(result.image, displayScale: result.displayScale)
-            showNotice("Image copied")
+            noticePresenter.showNotice("Image copied")
         case .keepInHistoryOnly:
             break
         case .copyRecognizedText, .reviewBeforeCopy:
@@ -347,10 +355,10 @@ final class AppCoordinator: NSObject {
         switch settings.postCaptureAction(for: .text) {
         case .copyRecognizedText:
             if text.isEmpty {
-                showNotice("No text recognized")
+                noticePresenter.showNotice("No text recognized")
             } else {
                 exportService.copyText(text)
-                showNotice("Text copied")
+                noticePresenter.showNotice("Text copied")
             }
         case .reviewBeforeCopy:
             showTextReview(text)
@@ -378,7 +386,7 @@ final class AppCoordinator: NSObject {
             text: text,
             onCopy: { [weak self] text in
                 self?.exportService.copyText(text)
-                self?.showNotice("Text copied")
+                self?.noticePresenter.showNotice("Text copied")
             },
             onClose: { [weak self] in
                 self?.textReviewControllers.removeValue(forKey: id)
@@ -424,6 +432,9 @@ final class AppCoordinator: NSObject {
             screenshotEnhancementService: screenshotEnhancementService,
             exportService: exportService,
             exportOptionsProvider: { [settings] in settings.exportOptions },
+            isSmartRedactAppleIntelligenceEnabled: { [settings] in
+                settings.smartRedactAppleIntelligenceEnabled
+            },
             initialPersistence: initialPersistence,
             retainsCaptureInHistory: retainsCaptureInHistory,
             onSessionSaved: { [weak self] id in
@@ -612,7 +623,7 @@ final class AppCoordinator: NSObject {
         let destination = LocalAgentSkillInstaller.globalSkillsDirectory
             .appendingPathComponent("opensnapx-ocr", isDirectory: true)
         copyToPasteboard(LocalAgentSkillInstaller.mcpConfiguration(for: destination))
-        showNotice("MCP configuration copied")
+        noticePresenter.showNotice("MCP configuration copied")
     }
 
     private func copyToPasteboard(_ text: String) {
@@ -672,11 +683,20 @@ final class AppCoordinator: NSObject {
 
     private func refreshHistoryWindow(_ controller: HistoryWindowController) async {
         let sessions = await historyStore.list()
-        var thumbnails: [UUID: CGImage] = [:]
-        for session in sessions {
-            if let payload = try? await historyStore.thumbnail(id: session.id) {
-                thumbnails[session.id] = payload.image
+        // Concurrent thumbnail loads: previously serial N+1 file I/O blocked
+        // the history window on large libraries.
+        let thumbnails: [UUID: CGImage] = await withTaskGroup(of: (UUID, CGImage?).self) { group in
+            for session in sessions {
+                group.addTask { [historyStore] in
+                    let image = try? await historyStore.thumbnail(id: session.id)
+                    return (session.id, image?.image)
+                }
             }
+            var merged: [UUID: CGImage] = [:]
+            for await (id, image) in group {
+                if let image { merged[id] = image }
+            }
+            return merged
         }
         controller.update(sessions, thumbnails: thumbnails)
     }
@@ -696,135 +716,30 @@ final class AppCoordinator: NSObject {
         settingsController?.refreshHistoryStatistics()
     }
 
-    private func showColorNotice(color: NSColor, hex: String) {
-        colorNoticeTask?.cancel()
-        colorNoticePanel?.close()
-
-        let panelSize = CGSize(width: 274, height: 72)
-        let panel = NSPanel(
-            contentRect: CGRect(origin: .zero, size: panelSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.ignoresMouseEvents = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
-
-        let effect = NSVisualEffectView(frame: CGRect(origin: .zero, size: panelSize))
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 16
-        effect.layer?.masksToBounds = true
-
-        let swatch = NSView()
-        swatch.translatesAutoresizingMaskIntoConstraints = false
-        swatch.wantsLayer = true
-        swatch.layer?.backgroundColor = color.cgColor
-        swatch.layer?.cornerRadius = 10
-        swatch.layer?.borderWidth = 1
-        swatch.layer?.borderColor = NSColor.white.withAlphaComponent(0.7).cgColor
-        swatch.setAccessibilityElement(true)
-        swatch.setAccessibilityLabel("Selected color \(hex)")
-
-        let title = NSTextField(labelWithString: "Color copied")
-        title.font = .systemFont(ofSize: 14, weight: .semibold)
-        let value = NSTextField(labelWithString: hex)
-        value.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
-        value.textColor = .secondaryLabelColor
-        let labels = NSStackView(views: [title, value])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 2
-
-        let check = NSImageView(image: NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil) ?? NSImage())
-        check.contentTintColor = .systemGreen
-        check.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
-
-        let content = NSStackView(views: [swatch, labels, check])
-        content.orientation = .horizontal
-        content.alignment = .centerY
-        content.spacing = 12
-        content.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            content.topAnchor.constraint(equalTo: effect.topAnchor),
-            content.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            swatch.widthAnchor.constraint(equalToConstant: 44),
-            swatch.heightAnchor.constraint(equalToConstant: 44),
-            check.widthAnchor.constraint(equalToConstant: 22),
-            check.heightAnchor.constraint(equalToConstant: 22)
-        ])
-
-        panel.contentView = effect
-        let screen = DisplayGeometry.screen(containing: NSEvent.mouseLocation) ?? NSScreen.main
-        if let visibleFrame = screen?.visibleFrame {
-            panel.setFrameOrigin(CGPoint(
-                x: visibleFrame.midX - panelSize.width / 2,
-                y: visibleFrame.maxY - panelSize.height - 56
-            ))
-        } else {
-            panel.center()
+    /// Flush debounced editor saves so termination does not lose the last ~350ms of edits.
+    func prepareForTermination() async {
+        for editor in Array(editorControllers.values) {
+            await editor.persistForTermination()
         }
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        colorNoticePanel = panel
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
-        }
-        colorNoticeTask = Task { [weak self, weak panel] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self, let panel else { return }
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.22
-                context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                panel.animator().alphaValue = 0
-            }, completionHandler: {
-                Task { @MainActor in panel.close() }
-            })
-            self.colorNoticePanel = nil
-            self.colorNoticeTask = nil
-        }
-    }
-
-    private func hexString(for color: NSColor) -> String? {
-        guard let color = color.usingColorSpace(.sRGB) else { return nil }
-        return String(
-            format: "#%02X%02X%02X",
-            Int((min(max(color.redComponent, 0), 1) * 255).rounded()),
-            Int((min(max(color.greenComponent, 0), 1) * 255).rounded()),
-            Int((min(max(color.blueComponent, 0), 1) * 255).rounded())
-        )
-    }
-
-    private func showNotice(_ text: String) {
-        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 220, height: 48), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        let effect = NSVisualEffectView()
-        effect.material = .hudWindow; effect.state = .active; effect.wantsLayer = true; effect.layer?.cornerRadius = 12
-        let label = NSTextField(labelWithString: text); label.alignment = .center; label.font = .systemFont(ofSize: 14, weight: .medium)
-        label.translatesAutoresizingMaskIntoConstraints = false; effect.addSubview(label)
-        NSLayoutConstraint.activate([label.leadingAnchor.constraint(equalTo: effect.leadingAnchor), label.trailingAnchor.constraint(equalTo: effect.trailingAnchor), label.centerYAnchor.constraint(equalTo: effect.centerYAnchor)])
-        panel.contentView = effect; panel.center(); panel.orderFrontRegardless()
-        Task { try? await Task.sleep(for: .seconds(1.4)); panel.orderOut(nil); panel.close() }
+        await historyPersistenceTracker.waitForAll()
     }
 
     private func present(_ error: Error) {
+        logger.error("Presenting error: \(error.localizedDescription, privacy: .public)")
         let alert = NSAlert(error: error)
-        alert.runModal()
+        if let window = NSApp.keyWindow ?? settingsController?.window ?? historyController?.window {
+            alert.beginSheetModal(for: window)
+        } else {
+            // Accessory app with no key window: non-blocking floating alert, never runModal.
+            alert.window.level = .floating
+            NSApp.activate(ignoringOtherApps: true)
+            alert.window.center()
+            alert.window.orderFrontRegardless()
+            Task {
+                try? await Task.sleep(for: .seconds(6))
+                alert.window.orderOut(nil)
+            }
+        }
     }
 
     @objc private func windowClosed(_ notification: Notification) {

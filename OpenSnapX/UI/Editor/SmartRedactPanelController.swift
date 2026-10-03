@@ -113,6 +113,7 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
     private let image: ImagePayload
     private let canvasSize: CGSize
     private let existingAnnotations: [Annotation]
+    private let allowsAppleIntelligence: Bool
     private let onApply: ([SensitiveContentSuggestion], RedactionEffect) -> Void
     private let preview: SmartRedactPreviewView
     private let statusLabel = NSTextField(labelWithString: "Scanning on this Mac…")
@@ -131,12 +132,14 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
         canvasSize: CGSize,
         existingAnnotations: [Annotation],
         service: any SensitiveContentDetectionService,
+        allowsAppleIntelligence: Bool = true,
         onApply: @escaping ([SensitiveContentSuggestion], RedactionEffect) -> Void
     ) {
         self.image = ImagePayload(image: image)
         self.canvasSize = canvasSize
         self.existingAnnotations = existingAnnotations
         self.service = service
+        self.allowsAppleIntelligence = allowsAppleIntelligence
         self.onApply = onApply
         preview = SmartRedactPreviewView(
             image: image,
@@ -172,9 +175,11 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
         root.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(root)
 
-        let explanation = NSTextField(wrappingLabelWithString: "Find faces, personal information, payment details, network addresses, and credentials using on-device analysis. Review every suggestion before applying it.")
+        let explanation = NSTextField(wrappingLabelWithString: allowsAppleIntelligence
+            ? "Find faces, personal information, payment details, network addresses, and credentials using on-device Vision analysis. On supported Macs this review may also use Apple's on-device Apple Intelligence model before suggestions appear. Nothing leaves this Mac—review every suggestion before applying it."
+            : "Find faces, personal information, payment details, network addresses, and credentials using on-device Vision analysis only. Review every suggestion before applying it.")
         explanation.textColor = .secondaryLabelColor
-        explanation.maximumNumberOfLines = 2
+        explanation.maximumNumberOfLines = 3
         progress.style = .spinning
         progress.controlSize = .small
         progress.startAnimation(nil)
@@ -260,7 +265,8 @@ final class SmartRedactPanelController: NSWindowController, NSWindowDelegate {
                 let result = try await service.detect(
                     in: image,
                     canvasSize: canvasSize,
-                    existingAnnotations: existingAnnotations
+                    existingAnnotations: existingAnnotations,
+                    allowsAppleIntelligence: allowsAppleIntelligence
                 )
                 guard !Task.isCancelled else { return }
                 show(result)

@@ -120,6 +120,6 @@ Captures made through MCP are held in memory only. They are not opened in the ed
 - `screenshot_too_large`: Retry with `include_screenshot: false`; OCR and metadata can still be returned.
 - Connector says OpenSnapX is not installed or launchable: Install/open the app, then retry.
 - Connector says Local MCP is disabled: Open **Settings → AI Agents** and enable it.
-- Connector reports a stale or unreachable socket: Quit and reopen OpenSnapX with Local MCP enabled.
+- Connector reports a stale or unreachable socket: Quit and reopen OpenSnapX with Local MCP enabled, then retry. Discovery uses the shared per-user socket (`/tmp/io.github.alan13367.OpenSnapX/mcp-<uid>.sock`) and needs no container or Full Disk Access. If that path is missing while MCP is enabled, check the menu-bar MCP status. A bind permission error can indicate incorrect build entitlements: directory file-access paths need trailing slashes, and a separate sandbox rule must allow Unix socket binding in the canonical rendezvous directory. Rebuild/reinstall a corrected app.
 
 Never unminimize, focus, click, type into, or otherwise manipulate a window as a workaround.

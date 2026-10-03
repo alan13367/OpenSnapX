@@ -99,5 +99,12 @@ enum RedactionEffect: String, CaseIterable, Sendable {
 
 struct ScreenshotEnhancementSuggestion: Sendable {
     var cropFrame: CanvasRect?
+    /// Presentation sized for the proposed crop (or full canvas when no crop).
     var backdrop: BackdropConfiguration
+    /// Presentation sized for the full canvas when border trim is disabled.
+    var uncroppedBackdrop: BackdropConfiguration
+
+    func backdrop(trimBorders: Bool) -> BackdropConfiguration {
+        trimBorders && cropFrame != nil ? backdrop : uncroppedBackdrop
+    }
 }

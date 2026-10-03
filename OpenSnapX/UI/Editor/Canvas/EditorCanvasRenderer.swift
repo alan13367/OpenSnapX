@@ -9,6 +9,10 @@ final class EditorCanvasRenderer {
 
     init(image: CGImage) {
         self.image = image
+        // Only blur + pixelate previews are cached (2 entries max). Without a
+        // limit, stale full-res previews survive editor resizes.
+        effectPreviewCache.countLimit = 2
+        effectPreviewCache.totalCostLimit = 64 * 1024 * 1024
     }
 
     func draw(

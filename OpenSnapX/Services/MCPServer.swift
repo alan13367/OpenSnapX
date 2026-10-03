@@ -4,10 +4,56 @@ import OSLog
 
 @MainActor
 final class UnixSocketMCPServer: MCPServer {
+    /// Shared rendezvous location outside the sandbox container. The container
+    /// pointer file is unreadable to other processes on systems that gate
+    /// cross-container reads (Tahoe returns EPERM even for the file owner),
+    /// which made MCP undiscoverable. This path is world-traversable so CLI
+    /// clients need no Full Disk Access; the socket itself stays 0600 and the
+    /// server still verifies the peer UID on accept.
+    static let sharedRendezvousDirectoryName = "io.github.alan13367.OpenSnapX"
+    // Canonical path: /tmp is a symlink to /private/tmp and sandbox
+    // temporary-exception matching is literal, so requesting /tmp/... does not
+    // match and bind(2) fails with EPERM. Clients may use either spelling.
+    static let sharedRendezvousParentPath = "/private/tmp"
+
+    /// Fixed per-user socket path computable without reading any file.
+    /// Requires the temporary-exception entitlement for the shared directory.
+    static func sharedSocketURL(uid: uid_t = getuid()) -> URL {
+        URL(
+            fileURLWithPath: "\(sharedRendezvousParentPath)/\(sharedRendezvousDirectoryName)/mcp-\(uid).sock",
+            isDirectory: false
+        )
+    }
+
+    /// Creates the shared rendezvous directory (mode 0700) when the sandbox
+    /// permits it. Returns nil otherwise so the caller falls back to the
+    /// container temp dir (previous behavior).
+    static func ensureSharedRendezvousDirectory(
+        parentPath: String = sharedRendezvousParentPath,
+        directoryName: String = sharedRendezvousDirectoryName,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let directory = URL(fileURLWithPath: "\(parentPath)/\(directoryName)", isDirectory: true)
+        do {
+            try fileManager.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            // Harden pre-existing directories (e.g. created before 0700 was set).
+            // Ignored when owned by another user — writability check below catches that.
+            try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            guard fileManager.isWritableFile(atPath: directory.path) else { return nil }
+            return directory
+        } catch {
+            return nil
+        }
+    }
+
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenSnapX", category: "MCP")
     private let toolHandler: any MCPToolHandling
     private let fileManager: FileManager
-    private let socketDirectory: URL
+    private let overrideSocketDirectory: URL?
     private let pointerURL: URL
 
     private var listener: MCPUnixSocketListener?
@@ -24,7 +70,7 @@ final class UnixSocketMCPServer: MCPServer {
     ) {
         self.toolHandler = toolHandler
         self.fileManager = fileManager
-        self.socketDirectory = socketDirectory ?? fileManager.temporaryDirectory
+        self.overrideSocketDirectory = socketDirectory
         self.pointerURL = pointerURL ?? Self.defaultPointerURL(fileManager: fileManager)
     }
 
@@ -35,10 +81,25 @@ final class UnixSocketMCPServer: MCPServer {
         self.generation = generation
 
         do {
-            let socketURL = socketDirectory.appendingPathComponent(
-                "opensnapx-mcp-\(generation.uuidString.prefix(12)).sock",
-                isDirectory: false
-            )
+            let socketURL: URL
+            if let overrideSocketDirectory {
+                // Explicit override (tests): unique name avoids collisions.
+                socketURL = overrideSocketDirectory.appendingPathComponent(
+                    "opensnapx-mcp-\(generation.uuidString.prefix(12)).sock",
+                    isDirectory: false
+                )
+            } else if let shared = Self.ensureSharedRendezvousDirectory(fileManager: fileManager) {
+                // Production: fixed per-user path — clients compute it directly.
+                socketURL = shared.appendingPathComponent("mcp-\(getuid()).sock", isDirectory: false)
+                logger.info("Local MCP socket at shared path \(socketURL.path, privacy: .public)")
+            } else {
+                // Sandbox denied the shared directory: container fallback (previous behavior).
+                socketURL = fileManager.temporaryDirectory.appendingPathComponent(
+                    "mcp-\(getuid()).sock",
+                    isDirectory: false
+                )
+                logger.info("Shared MCP rendezvous unavailable; using container fallback")
+            }
             let listener = try MCPUnixSocketListener(socketURL: socketURL, toolHandler: toolHandler)
             listener.onStatusChange = { [weak self] clients, activeRequests in
                 Task { @MainActor [weak self] in
@@ -56,9 +117,19 @@ final class UnixSocketMCPServer: MCPServer {
                     self.fail(message)
                 }
             }
-            try listener.start()
+            do {
+                try listener.start()
+            } catch let step as MCPServerTransportError {
+                throw step
+            } catch {
+                throw MCPServerTransportError.step("listen \(socketURL.path)", underlying: error)
+            }
             self.listener = listener
-            try publishSocketPath(socketURL.path)
+            do {
+                try publishSocketPath(socketURL.path)
+            } catch {
+                throw MCPServerTransportError.step("publish \(pointerURL.path)", underlying: error)
+            }
             setStatus(MCPServerStatus(phase: .listening))
             logger.info("Local MCP server started")
         } catch {
@@ -153,9 +224,15 @@ private final class MCPUnixSocketListener: @unchecked Sendable {
                     Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
                 }
             }
-            guard bindResult == 0 else { throw currentPOSIXError() }
-            guard chmod(socketURL.path, S_IRUSR | S_IWUSR) == 0 else { throw currentPOSIXError() }
-            guard Darwin.listen(descriptor, SOMAXCONN) == 0 else { throw currentPOSIXError() }
+            guard bindResult == 0 else {
+                throw MCPServerTransportError.step("bind \(socketURL.path)", underlying: currentPOSIXError())
+            }
+            guard chmod(socketURL.path, S_IRUSR | S_IWUSR) == 0 else {
+                throw MCPServerTransportError.step("chmod \(socketURL.path)", underlying: currentPOSIXError())
+            }
+            guard Darwin.listen(descriptor, SOMAXCONN) == 0 else {
+                throw MCPServerTransportError.step("listen \(socketURL.path)", underlying: currentPOSIXError())
+            }
             let flags = fcntl(descriptor, F_GETFL)
             guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
                 throw currentPOSIXError()
@@ -439,11 +516,14 @@ private final class MCPUnixConnection: @unchecked Sendable {
 
 private enum MCPServerTransportError: LocalizedError {
     case socketPathTooLong
+    case step(String, underlying: Error)
 
     var errorDescription: String? {
         switch self {
         case .socketPathTooLong:
             "The local MCP socket path is too long for macOS."
+        case let .step(step, underlying: underlying):
+            "MCP \(step) failed: \((underlying as NSError).localizedDescription)"
         }
     }
 }

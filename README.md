@@ -149,7 +149,7 @@ The Xcode project is generated from `project.yml`. Edit that source file and run
 
 OpenSnapX makes no network requests. Captures and OCR remain on the Mac. Editable source images created by normal image-capture workflows are retained for seven days by default—even after an exported image has been redacted—unless the history entry is deleted sooner. History can be turned off for new captures; existing entries remain until explicitly cleared. Capture Text, MCP images, and editor sessions created while History is off are processed in memory and are not retained by OpenSnapX. Share-sheet exports use a sandboxed temporary file that is deleted after ten minutes. See [PRIVACY.md](PRIVACY.md).
 
-Smart Redact and Enhance Screenshot also run locally. Smart Redact uses Vision on macOS 14 and later and can supplement its review with Apple's on-device Foundation Model when that model is available on macOS 26 or later. Suggestions that are not applied are not saved.
+Smart Redact and Enhance Screenshot also run locally. Smart Redact uses Vision on macOS 14 and later and can supplement its review with Apple's on-device Foundation Model when that model is available on macOS 26 or later and Settings → Smart Redact → Apple Intelligence is enabled. Suggestions that are not applied are not saved.
 
 ## Contributing
 

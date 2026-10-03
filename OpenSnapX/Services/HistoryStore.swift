@@ -11,6 +11,8 @@ struct HistoryStatistics: Equatable, Sendable {
 protocol HistoryStore: Sendable {
     func create(from result: CaptureResult) async throws -> CaptureSession
     func list() async -> [CaptureSession]
+    /// Newest-first recent sessions without paying full thumbnail/sort cost elsewhere.
+    func recent(limit: Int) async -> [CaptureSession]
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload)
     func save(_ session: CaptureSession) async throws
     func delete(id: UUID) async throws
@@ -18,6 +20,15 @@ protocol HistoryStore: Sendable {
     func cleanup(retentionDays: Int) async
     func thumbnail(id: UUID) async throws -> ImagePayload
     func statistics() async -> HistoryStatistics
+}
+
+extension HistoryStore {
+    /// Default for test doubles: derive from `list()`. `LocalHistoryStore`
+    /// overrides with a direct implementation.
+    func recent(limit: Int) async -> [CaptureSession] {
+        guard limit > 0 else { return [] }
+        return Array(await list().prefix(limit))
+    }
 }
 
 actor LocalHistoryStore: HistoryStore {
@@ -92,6 +103,13 @@ actor LocalHistoryStore: HistoryStore {
             .sorted { $0.manifest.createdAt > $1.manifest.createdAt }
     }
 
+    func recent(limit: Int) async -> [CaptureSession] {
+        guard limit > 0 else { return [] }
+        // list() already sorts newest-first; prefix avoids callers loading everything
+        // into menus when only a handful of rows are shown.
+        return Array(await list().prefix(limit))
+    }
+
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload) {
         let url = packageURL(for: id)
         let session = try readSession(at: url)
@@ -105,12 +123,18 @@ actor LocalHistoryStore: HistoryStore {
         var updated = session
         updated.manifest.modifiedAt = Date()
 
-        let source = try ImageCodec.image(at: url.appendingPathComponent("source.png"))
-        let rendered = try renderer.render(
-            source: ImagePayload(image: source),
-            session: updated,
-            options: ExportOptions()
-        ).image
+        // Heavy CoreGraphics work must not block the store actor for other
+        // history operations (list/thumbnail/statistics). ImagePayload is
+        // @unchecked Sendable so the detached task stays concurrency-safe.
+        let source = ImagePayload(image: try ImageCodec.image(at: url.appendingPathComponent("source.png")))
+        let renderer = self.renderer
+        let rendered = try await Task.detached(priority: .utility) { [source, renderer, updated] in
+            try renderer.render(
+                source: source,
+                session: updated,
+                options: ExportOptions()
+            ).image
+        }.value
         try writeMetadata(updated, into: url)
         try writeThumbnail(rendered, into: url)
     }
@@ -166,12 +190,15 @@ actor LocalHistoryStore: HistoryStore {
         }
 
         // Older packages may have metadata edits but only the original-image thumbnail.
-        let source = try ImageCodec.image(at: url.appendingPathComponent("source.png"))
-        let rendered = try renderer.render(
-            source: ImagePayload(image: source),
-            session: session,
-            options: ExportOptions()
-        ).image
+        let source = ImagePayload(image: try ImageCodec.image(at: url.appendingPathComponent("source.png")))
+        let renderer = self.renderer
+        let rendered = try await Task.detached(priority: .utility) { [source, renderer, session] in
+            try renderer.render(
+                source: source,
+                session: session,
+                options: ExportOptions()
+            ).image
+        }.value
         let thumbnail = try writeThumbnail(rendered, into: url)
         return ImagePayload(image: thumbnail)
     }

@@ -36,6 +36,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private let screenshotEnhancementService: any ScreenshotEnhancementService
     private let exportService: ExportService
     private let exportOptionsProvider: () -> ExportOptions
+    private let isSmartRedactAppleIntelligenceEnabled: () -> Bool
     private let onSessionSaved: (UUID) -> Void
     private let onDiscardCapture: (UUID) async throws -> Void
     private let retainsCaptureInHistory: Bool
@@ -50,6 +51,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var backdropPanelController: BackdropPanelController?
     private var smartRedactPanelController: SmartRedactPanelController?
     private var enhanceScreenshotPanelController: EnhanceScreenshotPanelController?
+    private var enhancementPreparationTask: Task<Void, Never>?
+    private var enhancementProgressWindow: NSPanel?
     private var isDiscardingCapture = false
     private var isPreparingEnhancement = false
     private var displayedCanvasMagnification: CGFloat = 1
@@ -64,6 +67,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         screenshotEnhancementService: any ScreenshotEnhancementService = LocalScreenshotEnhancementService(),
         exportService: ExportService,
         exportOptionsProvider: @escaping () -> ExportOptions = { ExportOptions() },
+        isSmartRedactAppleIntelligenceEnabled: @escaping () -> Bool = { SettingsStore.shared.smartRedactAppleIntelligenceEnabled },
         initialPersistence: Task<Void, Error>? = nil,
         retainsCaptureInHistory: Bool = true,
         onSessionSaved: @escaping (UUID) -> Void,
@@ -78,6 +82,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         self.screenshotEnhancementService = screenshotEnhancementService
         self.exportService = exportService
         self.exportOptionsProvider = exportOptionsProvider
+        self.isSmartRedactAppleIntelligenceEnabled = isSmartRedactAppleIntelligenceEnabled
         self.initialPersistence = initialPersistence
         self.retainsCaptureInHistory = retainsCaptureInHistory
         self.onSessionSaved = onSessionSaved
@@ -157,6 +162,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             self.mouseMonitor = nil
         }
         persistTask?.cancel()
+        enhancementPreparationTask?.cancel()
+        finishEnhancementPreparation()
         noticePresenter.dismissImmediately()
         NotificationCenter.default.removeObserver(
             self,
@@ -577,6 +584,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard let window else { return }
         if let smartRedactPanelController {
             smartRedactPanelController.window?.makeKeyAndOrderFront(nil)
+            window.makeKeyAndOrderFront(nil)
             return
         }
         canvas.commitTextEditing()
@@ -584,7 +592,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             image: sourceImage,
             canvasSize: session.manifest.outputPixelSize,
             existingAnnotations: session.annotations,
-            service: sensitiveContentDetectionService
+            service: sensitiveContentDetectionService,
+            allowsAppleIntelligence: isSmartRedactAppleIntelligenceEnabled()
         ) { [weak self] suggestions, effect in
             self?.applySmartRedactions(suggestions, effect: effect)
         }
@@ -621,17 +630,24 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         guard let window, !isPreparingEnhancement else { return }
         if let enhanceScreenshotPanelController {
             enhanceScreenshotPanelController.window?.makeKeyAndOrderFront(nil)
+            window.makeKeyAndOrderFront(nil)
             return
         }
         canvas.commitTextEditing()
         isPreparingEnhancement = true
-        noticePresenter.show("Analyzing screenshot on this Mac…", style: .information)
+        let progressWindow = EnhancementProgressSheet.make(
+            target: self,
+            cancelAction: #selector(cancelEnhancementPreparation)
+        )
+        enhancementProgressWindow = progressWindow
+        window.beginSheet(progressWindow)
+
         let currentSession = session
         let source = ImagePayload(image: sourceImage)
         let canvasSize = session.manifest.outputPixelSize
         let annotations = session.annotations
         let renderer = self.renderer
-        Task { [weak self] in
+        enhancementPreparationTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let suggestion = try await screenshotEnhancementService.propose(
@@ -639,6 +655,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     canvasSize: canvasSize,
                     annotations: annotations
                 )
+                try Task.checkCancellation()
                 let previews = try await Task.detached(priority: .userInitiated) {
                     try Self.makeEnhancementPreviews(
                         source: source,
@@ -647,12 +664,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                         renderer: renderer
                     )
                 }.value
-                guard !Task.isCancelled, self.window?.isVisible == true else {
-                    self.isPreparingEnhancement = false
+                try Task.checkCancellation()
+                guard self.isPreparingEnhancement, self.window?.isVisible == true else {
+                    self.finishEnhancementPreparation()
                     return
                 }
+                self.dismissEnhancementProgressSheet()
                 self.isPreparingEnhancement = false
-                self.noticePresenter.dismissImmediately()
+                self.enhancementPreparationTask = nil
                 let controller = EnhanceScreenshotPanelController(
                     beforeImage: previews.before,
                     currentContentImage: previews.currentContent,
@@ -662,16 +681,39 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     self?.applyEnhancement(suggestion)
                 }
                 self.enhanceScreenshotPanelController = controller
-                guard let panel = controller.window else { return }
-                window.beginSheet(panel) { [weak self] _ in
+                guard let host = self.window, let panel = controller.window else { return }
+                host.beginSheet(panel) { [weak self] _ in
                     self?.enhanceScreenshotPanelController = nil
                 }
             } catch is CancellationError {
-                self.isPreparingEnhancement = false
+                self.finishEnhancementPreparation()
             } catch {
-                self.isPreparingEnhancement = false
-                self.present(error)
+                self.finishEnhancementPreparation()
+                if self.window?.isVisible == true {
+                    self.present(error)
+                }
             }
+        }
+    }
+
+    @objc private func cancelEnhancementPreparation() {
+        enhancementPreparationTask?.cancel()
+        finishEnhancementPreparation()
+    }
+
+    private func finishEnhancementPreparation() {
+        dismissEnhancementProgressSheet()
+        isPreparingEnhancement = false
+        enhancementPreparationTask = nil
+    }
+
+    private func dismissEnhancementProgressSheet() {
+        guard let progress = enhancementProgressWindow else { return }
+        enhancementProgressWindow = nil
+        if let host = progress.sheetParent {
+            host.endSheet(progress)
+        } else {
+            progress.orderOut(nil)
         }
     }
 
@@ -860,6 +902,17 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         isDiscardingCapture = true
         persistTask?.cancel()
         window?.close()
+    }
+
+    /// Synchronously flush any debounced edits so app termination does not lose them.
+    /// Called by the coordinator during `applicationShouldTerminate`.
+    func persistForTermination() async {
+        canvas.commitTextEditing()
+        persistTask?.cancel()
+        persistTask = nil
+        guard retainsCaptureInHistory, !isDiscardingCapture else { return }
+        guard (try? await waitForInitialPersistence()) != nil else { return }
+        try? await historyStore.save(session)
     }
 
     private func present(_ error: Error) {

@@ -292,6 +292,20 @@ final class ShortcutSettingsTests: XCTestCase {
         XCTAssertTrue(SettingsStore(defaults: defaults).mcpEnabled)
     }
 
+    func testSmartRedactAppleIntelligenceDefaultsToEnabledAndPersistsOptOut() {
+        let suiteName = "OpenSnapXTests.smartRedactAI.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = SettingsStore(defaults: defaults)
+        XCTAssertTrue(settings.smartRedactAppleIntelligenceEnabled)
+
+        settings.smartRedactAppleIntelligenceEnabled = false
+        XCTAssertFalse(SettingsStore(defaults: defaults).smartRedactAppleIntelligenceEnabled)
+    }
+
     func testShortcutDisplayStringUsesMacModifierOrder() {
         let shortcut = ShortcutDefinition(
             keyCode: UInt32(kVK_ANSI_4),

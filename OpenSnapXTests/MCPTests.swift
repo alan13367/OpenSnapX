@@ -590,6 +590,27 @@ final class MCPServerLifecycleTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: skill.appendingPathComponent("scripts/call.sh").path))
     }
 
+    func testSharedSocketPathIsFixedPerUser() {
+        let url = UnixSocketMCPServer.sharedSocketURL(uid: 501)
+        XCTAssertEqual(url.path, "/private/tmp/io.github.alan13367.OpenSnapX/mcp-501.sock")
+    }
+
+    func testSharedRendezvousDirectoryIsUserPrivate() throws {
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opensnapx-mcp-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let directory = try XCTUnwrap(UnixSocketMCPServer.ensureSharedRendezvousDirectory(
+            parentPath: parent.path,
+            directoryName: "rendezvous"
+        ))
+        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        let permissions = try XCTUnwrap(attributes[.posixPermissions] as? NSNumber)
+        XCTAssertEqual(permissions.intValue & 0o777, 0o700)
+        XCTAssertTrue(FileManager.default.isWritableFile(atPath: directory.path))
+    }
+
     func testServerPublishesAndRemovesRestrictedSocket() throws {
         let root = FileManager.default.temporaryDirectory
         let pointer = root.appendingPathComponent("opensnapx-mcp-test-\(UUID().uuidString.prefix(8)).pointer")

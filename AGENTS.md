@@ -40,7 +40,7 @@ script/         # build.sh, build_and_run.sh
 - **Coordinator owns flow.** `AppCoordinator` wires shortcuts, overlays, editor, history, permissions, and MCP start/stop/status. Don’t scatter capture or MCP lifecycle across unrelated controllers.
 - **Editor boundaries.** Under `UI/Editor`, `EditorWindowController` orchestrates session/services/undo; `EditorToolbarController` emits value-typed commands; `EditorCanvasView` owns input and annotation mutation; `EditorCanvasRenderer` only draws previews; `AnnotationCanvasGeometry` contains deterministic geometry. Keep resize, backdrop, and text-formatting UI in their existing subcomponents rather than growing the window controller or canvas renderer.
 - **History packages.** Editable captures are atomic `.opensnapx` directories (manifest + source PNG + annotations + optional OCR + thumbnail). Preserve that format when changing persistence.
-- **Sandbox.** App is sandboxed; only user-selected file read/write beyond the container. No network entitlements. Local MCP uses a Unix socket under the container temp dir plus a user-readable pointer file — not TCP.
+- **Sandbox.** App is sandboxed; only user-selected file read/write beyond the container, plus a temporary exception for the shared MCP rendezvous dir (`/tmp/io.github.alan13367.OpenSnapX`, socket `mcp-<uid>.sock`, mode `0600`). No network entitlements. Local MCP never uses TCP.
 - **Capture split.** Interactive capture uses `CaptureService`. Agent window capture uses `WindowCaptureService` (`ScreenCaptureService` implements both). MCP must not activate, focus, unminimize, or control other apps.
 
 ## Optional local MCP
@@ -56,9 +56,19 @@ Opt-in via Settings/onboarding (`SettingsStore.mcpEnabled`, default `false`). Wh
 
 **Tools:** `opensnapx_status`, `opensnapx_list_windows`, `opensnapx_capture_window_ocr`.
 
-**Socket discovery:** pointer at  
-`~/Library/Containers/io.github.alan13367.OpenSnapX/Data/Library/Application Support/OpenSnapX/MCP/socket-path`  
-(mode `0600`). Clients (`connect.sh` / `call.sh`) read that path; they never open a network port.
+**Socket discovery:** fixed per-user socket at
+`/tmp/io.github.alan13367.OpenSnapX/mcp-<uid>.sock`
+(canonical path `/private/tmp/…`; the server must bind the canonical spelling
+because sandbox temporary-exception matching is literal — see
+`UnixSocketMCPServer.sharedSocketURL`).
+The file-access entitlement paths need trailing slashes to include directory
+contents. A separate `temporary-exception.sbpl` rule permits `network-bind`
+only under the canonical rendezvous directory; file access alone is insufficient.
+Do not replace it with broad `network.server` or `network.client` entitlements.
+Fallback pointer (pre-shared-path clients) at
+`~/Library/Containers/io.github.alan13367.OpenSnapX/Data/Library/Application Support/OpenSnapX/MCP/socket-path`
+(mode `0600`; unreadable to other processes on systems that gate cross-container reads).
+Clients (`connect.sh` / `call.sh`) try the shared socket first, then the pointer; they never open a network port.
 
 **Invariants (do not break):**
 

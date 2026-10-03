@@ -8,7 +8,10 @@ protocol ImageRenderer: Sendable {
     func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload
 }
 
-struct CoreGraphicsImageRenderer: ImageRenderer {
+/// Class (not struct): `CIContext` is a reference type that is safe for
+/// concurrent use but not `Sendable`. A struct holding it would copy the
+/// reference on every pass and misrepresent value semantics.
+final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
     func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload {

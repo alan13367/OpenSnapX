@@ -78,6 +78,9 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
         super.init(frame: CGRect(origin: .zero, size: canvasSize))
         counter = (annotations.compactMap(\.counter).max() ?? 0) + 1
         wantsLayer = true
+        // Annotations are drawn with AppKit paths that are safe to render off-main;
+        // the view itself stays @MainActor, this only permits concurrent drawRect.
+        canDrawConcurrently = true
         setAccessibilityRole(.image)
         setAccessibilityLabel("Screenshot annotation canvas")
     }
@@ -367,14 +370,14 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, NSPopoverDelegate, Edi
                   let selectedID, let selected = annotations.first(where: { $0.id == selectedID }) {
             copiedAnnotation = selected
         } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "v", let copiedAnnotation {
-            var copy = AnnotationCanvasGeometry.translated(copiedAnnotation, by: CGPoint(x: 12, y: 12))
+            var copy = AnnotationCanvasGeometry.translatedClamped(copiedAnnotation, by: CGPoint(x: 12, y: 12), in: bounds)
             copy.id = UUID()
             annotations.append(copy)
             selectedID = copy.id
             onAnnotationsChanged?(annotations)
         } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "d",
                   let selectedID, let selected = annotations.first(where: { $0.id == selectedID }) {
-            var copy = AnnotationCanvasGeometry.translated(selected, by: CGPoint(x: 12, y: 12))
+            var copy = AnnotationCanvasGeometry.translatedClamped(selected, by: CGPoint(x: 12, y: 12), in: bounds)
             copy.id = UUID()
             annotations.append(copy)
             self.selectedID = copy.id

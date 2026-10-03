@@ -21,11 +21,15 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
         self.onApply = onApply
         self.currentContentImage = currentContentImage
         self.proposedContentImage = proposedContentImage
-        controls = BackdropControlsView(configuration: suggestion.backdrop)
+        let initialBackdrop = suggestion.backdrop(trimBorders: suggestion.cropFrame != nil)
+        controls = BackdropControlsView(configuration: initialBackdrop)
         afterPreview = BackdropPreviewView(
-            image: proposedContentImage,
-            imagePixelSize: CGSize(width: proposedContentImage.width, height: proposedContentImage.height),
-            configuration: suggestion.backdrop
+            image: suggestion.cropFrame == nil ? currentContentImage : proposedContentImage,
+            imagePixelSize: {
+                let image = suggestion.cropFrame == nil ? currentContentImage : proposedContentImage
+                return CGSize(width: image.width, height: image.height)
+            }(),
+            configuration: initialBackdrop
         )
         trimBorders = NSButton(
             checkboxWithTitle: suggestion.cropFrame == nil
@@ -137,8 +141,16 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
     }
 
     @objc private func trimChanged() {
-        let image = trimBorders.state == .on ? proposedContentImage : currentContentImage
+        let trimEnabled = trimBorders.state == .on
+        let image = trimEnabled ? proposedContentImage : currentContentImage
         afterPreview.updateImage(image, pixelSize: CGSize(width: image.width, height: image.height))
+        let sizedBackdrop = suggestion.backdrop(trimBorders: trimEnabled)
+        var configuration = controls.configuration
+        configuration.padding = sizedBackdrop.padding
+        configuration.cornerRadius = sizedBackdrop.cornerRadius
+        configuration.shadowRadius = sizedBackdrop.shadowRadius
+        controls.setConfiguration(configuration)
+        afterPreview.configuration = configuration
     }
 
     @objc private func cancel() {
@@ -147,9 +159,12 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
     }
 
     @objc private func apply() {
+        let trimEnabled = trimBorders.state == .on
+        let configuration = controls.configuration
         onApply(ScreenshotEnhancementSuggestion(
-            cropFrame: trimBorders.state == .on ? suggestion.cropFrame : nil,
-            backdrop: controls.configuration
+            cropFrame: trimEnabled ? suggestion.cropFrame : nil,
+            backdrop: configuration,
+            uncroppedBackdrop: configuration
         ))
         guard let window else { return }
         window.sheetParent?.endSheet(window, returnCode: .OK)

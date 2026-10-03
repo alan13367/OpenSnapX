@@ -11,7 +11,8 @@ protocol SensitiveContentDetectionService: Sendable {
     func detect(
         in image: ImagePayload,
         canvasSize: CGSize,
-        existingAnnotations: [Annotation]
+        existingAnnotations: [Annotation],
+        allowsAppleIntelligence: Bool
     ) async throws -> SensitiveContentDetectionResult
 }
 
@@ -42,10 +43,13 @@ struct VisionSensitiveContentDetectionService: SensitiveContentDetectionService 
     func detect(
         in image: ImagePayload,
         canvasSize: CGSize,
-        existingAnnotations: [Annotation]
+        existingAnnotations: [Annotation],
+        allowsAppleIntelligence: Bool
     ) async throws -> SensitiveContentDetectionResult {
         let scan = try await Self.scan(image.image)
-        let contextual = await contextualClassifier.classify(lines: scan.lines)
+        let contextual = allowsAppleIntelligence
+            ? await contextualClassifier.classify(lines: scan.lines)
+            : ContextualSensitiveClassification()
         let canvasBounds = CGRect(origin: .zero, size: canvasSize)
 
         var suggestions = scan.findings.map { finding in

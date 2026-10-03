@@ -694,7 +694,7 @@ struct MCPToolService: MCPToolHandling {
     }
 
     private static func timestamp(_ date: Date) -> String {
-        ISO8601DateFormatter().string(from: date)
+        date.formatted(.iso8601)
     }
 }
 
@@ -725,7 +725,7 @@ private struct PreparedCaptureImage: @unchecked Sendable {
 private actor MCPToolRequestLimiter {
     private let limit: Int
     private var activeRequests = 0
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     init(limit: Int) {
         self.limit = max(1, limit)
@@ -734,27 +734,42 @@ private actor MCPToolRequestLimiter {
     func run<Result: Sendable>(
         _ operation: @Sendable () async -> Result
     ) async -> Result {
-        await acquire()
-        let result = await operation()
-        release()
-        return result
+        let holdsSlot = await acquire()
+        defer { if holdsSlot { release() } }
+        return await operation()
     }
 
-    private func acquire() async {
+    /// Returns true when the caller holds a limiter slot and must release it.
+    /// A task cancelled while queued returns false (no slot) so accounting stays exact.
+    private func acquire() async -> Bool {
         if activeRequests < limit {
             activeRequests += 1
-            return
+            return true
         }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        // Resume with `false`: queued task wakes without claiming a slot.
+        if let waiter = waiters.removeValue(forKey: id) {
+            waiter.resume(returning: false)
         }
     }
 
     private func release() {
-        guard !waiters.isEmpty else {
+        // Hand the freed slot directly to the next waiter to avoid races.
+        if let next = waiters.keys.first, let waiter = waiters.removeValue(forKey: next) {
+            waiter.resume(returning: true)
+            // activeRequests stays the same: slot transfers to the resumed task.
+        } else {
             activeRequests = max(0, activeRequests - 1)
-            return
         }
-        waiters.removeFirst().resume()
     }
 }

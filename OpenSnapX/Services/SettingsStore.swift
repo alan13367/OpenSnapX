@@ -14,6 +14,7 @@ final class SettingsStore {
         static let exportFormat = "exportFormat"
         static let jpegQuality = "jpegQuality"
         static let mcpEnabled = "mcpEnabled"
+        static let smartRedactAppleIntelligenceEnabled = "smartRedactAppleIntelligenceEnabled"
         static let postCaptureActionPrefix = "postCaptureAction."
     }
 
@@ -28,7 +29,8 @@ final class SettingsStore {
             Key.launchAtLogin: false,
             Key.exportFormat: ExportFormat.png.rawValue,
             Key.jpegQuality: 0.9,
-            Key.mcpEnabled: false
+            Key.mcpEnabled: false,
+            Key.smartRedactAppleIntelligenceEnabled: true
         ]
         for mode in CaptureMode.allCases {
             registeredDefaults[postCaptureActionKey(for: mode)] = PostCaptureAction.defaultAction(for: mode).rawValue
@@ -82,6 +84,12 @@ final class SettingsStore {
     var mcpEnabled: Bool {
         get { defaults.bool(forKey: Key.mcpEnabled) }
         set { defaults.set(newValue, forKey: Key.mcpEnabled) }
+    }
+
+    /// When true, Smart Redact may use Apple's on-device Foundation Model on supported Macs.
+    var smartRedactAppleIntelligenceEnabled: Bool {
+        get { defaults.bool(forKey: Key.smartRedactAppleIntelligenceEnabled) }
+        set { defaults.set(newValue, forKey: Key.smartRedactAppleIntelligenceEnabled) }
     }
 
     func postCaptureAction(for mode: CaptureMode) -> PostCaptureAction {

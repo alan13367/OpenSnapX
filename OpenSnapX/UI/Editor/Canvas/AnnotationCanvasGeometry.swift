@@ -164,6 +164,27 @@ struct AnnotationCanvasGeometry {
         CGPoint(x: min(max(0, point.x), bounds.maxX), y: min(max(0, point.y), bounds.maxY))
     }
 
+    /// Translate then clamp so pasted/duplicated annotations stay on-canvas.
+    static func translatedClamped(_ annotation: Annotation, by delta: CGPoint, in bounds: CGRect) -> Annotation {
+        let moved = translated(annotation, by: delta)
+        var result = moved
+        var frame = moved.frame.cgRect
+        // Clamp origin so the frame stays at least partially visible.
+        let maxX = max(0, bounds.maxX - min(frame.width, bounds.width))
+        let maxY = max(0, bounds.maxY - min(frame.height, bounds.height))
+        let clampedOrigin = CGPoint(
+            x: min(max(0, frame.minX), maxX),
+            y: min(max(0, frame.minY), maxY)
+        )
+        let actualDelta = CGPoint(x: clampedOrigin.x - moved.frame.cgRect.minX, y: clampedOrigin.y - moved.frame.cgRect.minY)
+        if actualDelta.x != 0 || actualDelta.y != 0 {
+            frame.origin = clampedOrigin
+            result.frame = CanvasRect(frame)
+            result.points = movedPoints(moved.points, by: actualDelta)
+        }
+        return result
+    }
+
     static func ocrFrame(for result: OCRResult, in bounds: CGRect) -> CGRect {
         let normalized = result.normalizedBounds.cgRect
         return CGRect(

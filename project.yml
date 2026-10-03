@@ -53,6 +53,13 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.files.user-selected.read-write: true
+        com.apple.security.temporary-exception.files.absolute-path.read-write:
+          # Directory exceptions need a trailing slash to include the socket inside.
+          - /private/tmp/io.github.alan13367.OpenSnapX/
+          - /tmp/io.github.alan13367.OpenSnapX/
+        # File access alone does not allow binding an AF_UNIX socket outside the container.
+        com.apple.security.temporary-exception.sbpl:
+          - '(allow network-bind (subpath "/private/tmp/io.github.alan13367.OpenSnapX"))'
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.alan13367.OpenSnapX

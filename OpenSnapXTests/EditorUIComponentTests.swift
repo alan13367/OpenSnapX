@@ -158,9 +158,12 @@ final class EditorUIComponentTests: XCTestCase {
         var backdrop = BackdropConfiguration()
         backdrop.isEnabled = true
         backdrop.padding = 40
+        var uncropped = backdrop
+        uncropped.padding = 48
         let suggestion = ScreenshotEnhancementSuggestion(
             cropFrame: CanvasRect(CGRect(x: 5, y: 5, width: 110, height: 70)),
-            backdrop: backdrop
+            backdrop: backdrop,
+            uncroppedBackdrop: uncropped
         )
         var applied: ScreenshotEnhancementSuggestion?
         let controller = EnhanceScreenshotPanelController(
@@ -181,6 +184,48 @@ final class EditorUIComponentTests: XCTestCase {
         XCTAssertEqual(applied?.backdrop, backdrop)
     }
 
+    func testEnhanceReviewUsesUncroppedBackdropSizingWhenTrimDisabled() throws {
+        let image = try solidImage(width: 120, height: 80)
+        var croppedBackdrop = BackdropConfiguration()
+        croppedBackdrop.isEnabled = true
+        croppedBackdrop.padding = 32
+        croppedBackdrop.cornerRadius = 12
+        croppedBackdrop.shadowRadius = 14
+        var uncroppedBackdrop = croppedBackdrop
+        uncroppedBackdrop.padding = 64
+        uncroppedBackdrop.cornerRadius = 20
+        uncroppedBackdrop.shadowRadius = 24
+        let suggestion = ScreenshotEnhancementSuggestion(
+            cropFrame: CanvasRect(CGRect(x: 5, y: 5, width: 110, height: 70)),
+            backdrop: croppedBackdrop,
+            uncroppedBackdrop: uncroppedBackdrop
+        )
+        var applied: ScreenshotEnhancementSuggestion?
+        let controller = EnhanceScreenshotPanelController(
+            beforeImage: image,
+            currentContentImage: image,
+            proposedContentImage: image,
+            suggestion: suggestion
+        ) { applied = $0 }
+        let content = try XCTUnwrap(controller.window?.contentView)
+        content.layoutSubtreeIfNeeded()
+        let trim = try XCTUnwrap(findSubview(of: NSButton.self, in: content) {
+            $0.title == "Trim uniform outer borders"
+        })
+        trim.state = .off
+        _ = trim.sendAction(trim.action, to: trim.target)
+        let apply = try XCTUnwrap(findSubview(of: NSButton.self, in: content) {
+            $0.title == "Apply Enhancement"
+        })
+
+        apply.performClick(nil)
+
+        XCTAssertNil(applied?.cropFrame)
+        XCTAssertEqual(applied?.backdrop.padding, uncroppedBackdrop.padding)
+        XCTAssertEqual(applied?.backdrop.cornerRadius, uncroppedBackdrop.cornerRadius)
+        XCTAssertEqual(applied?.backdrop.shadowRadius, uncroppedBackdrop.shadowRadius)
+    }
+
     func testSmartRedactPreselectsStandardFindingsAndLeavesPossibleFindingsUnchecked() async throws {
         let image = try solidImage(width: 120, height: 80)
         let high = SensitiveContentSuggestion(
@@ -198,14 +243,16 @@ final class EditorUIComponentTests: XCTestCase {
             source: .appleIntelligence
         )
         var applied: ([SensitiveContentSuggestion], RedactionEffect)?
+        let service = SensitiveContentDetectionServiceStub(result: SensitiveContentDetectionResult(
+            suggestions: [high, possible],
+            usedAppleIntelligence: true
+        ))
         let controller = SmartRedactPanelController(
             image: image,
             canvasSize: CGSize(width: 120, height: 80),
             existingAnnotations: [],
-            service: SensitiveContentDetectionServiceStub(result: SensitiveContentDetectionResult(
-                suggestions: [high, possible],
-                usedAppleIntelligence: true
-            ))
+            service: service,
+            allowsAppleIntelligence: false
         ) { suggestions, effect in
             applied = (suggestions, effect)
         }
@@ -219,6 +266,7 @@ final class EditorUIComponentTests: XCTestCase {
             $0.title == "Apply Selected"
         })
 
+        XCTAssertEqual(service.lastAllowsAppleIntelligence, false)
         XCTAssertEqual(possibleButton.state, .off)
         apply.performClick(nil)
         XCTAssertEqual(applied?.0.map(\.id), [high.id])
@@ -306,15 +354,22 @@ private final class EditorToolbarDelegateSpy: EditorToolbarControllerDelegate {
     }
 }
 
-private struct SensitiveContentDetectionServiceStub: SensitiveContentDetectionService {
+private final class SensitiveContentDetectionServiceStub: SensitiveContentDetectionService, @unchecked Sendable {
     var result: SensitiveContentDetectionResult
+    private(set) var lastAllowsAppleIntelligence: Bool?
+
+    init(result: SensitiveContentDetectionResult) {
+        self.result = result
+    }
 
     func detect(
         in image: ImagePayload,
         canvasSize: CGSize,
-        existingAnnotations: [Annotation]
+        existingAnnotations: [Annotation],
+        allowsAppleIntelligence: Bool
     ) async throws -> SensitiveContentDetectionResult {
-        result
+        lastAllowsAppleIntelligence = allowsAppleIntelligence
+        return result
     }
 }
 

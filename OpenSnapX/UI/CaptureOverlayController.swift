@@ -47,54 +47,58 @@ final class CaptureOverlayController {
         completed = false
         activeMode = mode
         self.candidates = candidates
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            let screens = NSScreen.screens
-            let desktopFrame = screens.reduce(CGRect.null) { $0.union($1.frame) }
-            for screen in screens {
-                guard let displayID = DisplayGeometry.displayID(for: screen) else { continue }
-                let panel = OverlayPanel(
-                    contentRect: CaptureOverlayGeometry.panelContentRect(for: screen.frame),
-                    styleMask: [.borderless],
-                    backing: .buffered,
-                    defer: false,
-                    screen: screen
-                )
-                panel.setFrame(screen.frame, display: false)
-                panel.level = .screenSaver
-                panel.backgroundColor = .clear
-                panel.isOpaque = false
-                panel.hasShadow = false
-                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-                panel.ignoresMouseEvents = false
-                panel.acceptsMouseMovedEvents = true
-                let view = CaptureOverlayView(
-                    screen: screen,
-                    displayID: displayID,
-                    mode: mode,
-                    candidates: candidates,
-                    desktopFrame: desktopFrame
-                )
-                view.onComplete = { [weak self] result in self?.finish(result) }
-                view.onCancel = { [weak self] in self?.cancel() }
-                view.onWindowHover = { [weak self] candidate in self?.updateHoveredWindow(candidate) }
-                view.onModeToggle = { [weak self] in self?.toggleSelectionMode() }
-                view.onSelectionChanged = { [weak self] selection in
-                    self?.updateRegionSelection(selection)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                let screens = NSScreen.screens
+                let desktopFrame = screens.reduce(CGRect.null) { $0.union($1.frame) }
+                for screen in screens {
+                    guard let displayID = DisplayGeometry.displayID(for: screen) else { continue }
+                    let panel = OverlayPanel(
+                        contentRect: CaptureOverlayGeometry.panelContentRect(for: screen.frame),
+                        styleMask: [.borderless],
+                        backing: .buffered,
+                        defer: false,
+                        screen: screen
+                    )
+                    panel.setFrame(screen.frame, display: false)
+                    panel.level = .screenSaver
+                    panel.backgroundColor = .clear
+                    panel.isOpaque = false
+                    panel.hasShadow = false
+                    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                    panel.ignoresMouseEvents = false
+                    panel.acceptsMouseMovedEvents = true
+                    let view = CaptureOverlayView(
+                        screen: screen,
+                        displayID: displayID,
+                        mode: mode,
+                        candidates: candidates,
+                        desktopFrame: desktopFrame
+                    )
+                    view.onComplete = { [weak self] result in self?.finish(result) }
+                    view.onCancel = { [weak self] in self?.cancel() }
+                    view.onWindowHover = { [weak self] candidate in self?.updateHoveredWindow(candidate) }
+                    view.onModeToggle = { [weak self] in self?.toggleSelectionMode() }
+                    view.onSelectionChanged = { [weak self] selection in
+                        self?.updateRegionSelection(selection)
+                    }
+                    panel.contentView = view
+                    views.append(view)
+                    windows.append(panel)
+                    panel.orderFrontRegardless()
                 }
-                panel.contentView = view
-                views.append(view)
-                windows.append(panel)
-                panel.orderFrontRegardless()
+                NSApp.activate(ignoringOtherApps: true)
+                windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.makeKey()
+                if activeMode == .window {
+                    updateHoveredWindow(WindowSelectionEngine.frontmostCandidate(
+                        at: NSEvent.mouseLocation,
+                        in: candidates
+                    ))
+                }
             }
-            NSApp.activate(ignoringOtherApps: true)
-            windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.makeKey()
-            if activeMode == .window {
-                updateHoveredWindow(WindowSelectionEngine.frontmostCandidate(
-                    at: NSEvent.mouseLocation,
-                    in: candidates
-                ))
-            }
+        } onCancel: {
+            Task { @MainActor in self.cancel() }
         }
     }
 

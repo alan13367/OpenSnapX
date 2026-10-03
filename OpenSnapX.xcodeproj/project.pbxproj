@@ -41,6 +41,7 @@
 		69DD99005F1C10A0E99D2C85 /* ScreenshotIntelligenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65754C1A457C8A912396FCA6 /* ScreenshotIntelligenceTests.swift */; };
 		6A0F920061F983159DFA89E5 /* ImageRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A99A751402F3778AAA6F4DC /* ImageRendererTests.swift */; };
 		6BA5EBB601A2E8760E7F0055 /* ShortcutSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AB10C59EF2465904FDB1B53 /* ShortcutSettingsTests.swift */; };
+		6DA8F2895B4741A9A03901D5 /* AppNoticePresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A35779DDEA20CD06603F8F7 /* AppNoticePresenter.swift */; };
 		6DC314D10DDDF3200D6F9616 /* MCPProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB6F48E41BB105DE1F5CB8B7 /* MCPProtocol.swift */; };
 		72D9C01356F23DB2FC75A1A7 /* ScreenCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38A9A269149B4B5CA65F96FE /* ScreenCaptureService.swift */; };
 		738359CE39E386C31C64843D /* OCRService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20437A257A1EE73ED66F78D /* OCRService.swift */; };
@@ -62,6 +63,7 @@
 		B6FC6B9326931F83ACC00BA8 /* ExportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3747C4B6293991C7701E73A3 /* ExportService.swift */; };
 		B7228902F32EE982BCD03FA7 /* EditorToolbarModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1493064AFB6C02A11D423A0D /* EditorToolbarModels.swift */; };
 		BBAB86FEC5BBF24E965AFF0B /* EditorNoticePresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E247DB9D1F380086586902A /* EditorNoticePresenter.swift */; };
+		C57D9FC8F61DE67CF3CB7436 /* EditorEnhancementProgressSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE8E3117BF315BB5D2476E6C /* EditorEnhancementProgressSheet.swift */; };
 		CDD6FDEC2C20F9DD92CCCEDE /* EditorCanvasRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9209DFF413291C257A4DB18 /* EditorCanvasRenderer.swift */; };
 		CE63113B23CA3C8210606911 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0FB2E1A9E2B93202897D374 /* AppDelegate.swift */; };
 		D0A04888190924725F066B41 /* Color.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A425F4DF73BEC5C2B9ECFB5 /* Color.swift */; };
@@ -127,6 +129,7 @@
 		87DEF211632EF49EFFAD613F /* ScrollingCaptureEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollingCaptureEngineTests.swift; sourceTree = "<group>"; };
 		87F72801932FDC4A48F65918 /* OpenSnapXTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = OpenSnapXTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		89D6A7F2EEBAED46782AB890 /* ScrollingCaptureEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollingCaptureEngine.swift; sourceTree = "<group>"; };
+		8A35779DDEA20CD06603F8F7 /* AppNoticePresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNoticePresenter.swift; sourceTree = "<group>"; };
 		96AB0833B5515614A3129BA9 /* FoundationModelSensitiveContentClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FoundationModelSensitiveContentClassifier.swift; sourceTree = "<group>"; };
 		9C91CA3316F3938366FF1CEA /* MCPToolService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPToolService.swift; sourceTree = "<group>"; };
 		A5FE96960DE8188880DD9C70 /* MCPServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPServer.swift; sourceTree = "<group>"; };
@@ -135,6 +138,7 @@
 		B9E13BA6B70B53F7F9C3039F /* AgentSkillInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentSkillInstaller.swift; sourceTree = "<group>"; };
 		BAA5AE330769B7EA9F12D954 /* MCPModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPModels.swift; sourceTree = "<group>"; };
 		BB6F48E41BB105DE1F5CB8B7 /* MCPProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MCPProtocol.swift; sourceTree = "<group>"; };
+		BE8E3117BF315BB5D2476E6C /* EditorEnhancementProgressSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorEnhancementProgressSheet.swift; sourceTree = "<group>"; };
 		C0FB2E1A9E2B93202897D374 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		C2FF07518FFA6C5F091EE40A /* PostCaptureAction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PostCaptureAction.swift; sourceTree = "<group>"; };
 		C5B7342B509D01F8BB3A91EB /* ImageCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageCodec.swift; sourceTree = "<group>"; };
@@ -204,6 +208,7 @@
 			isa = PBXGroup;
 			children = (
 				7AF55E343ACF27D605F74F6A /* EditorChromeViews.swift */,
+				BE8E3117BF315BB5D2476E6C /* EditorEnhancementProgressSheet.swift */,
 				4E247DB9D1F380086586902A /* EditorNoticePresenter.swift */,
 				564E8620A98B5A01CE46C41D /* EditorTool.swift */,
 				1D3B319BDA4536076BE05D0A /* EditorToolbarController.swift */,
@@ -302,6 +307,7 @@
 			children = (
 				70A09CD66815B42CF3F8602B /* AppCoordinator.swift */,
 				C0FB2E1A9E2B93202897D374 /* AppDelegate.swift */,
+				8A35779DDEA20CD06603F8F7 /* AppNoticePresenter.swift */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -448,6 +454,7 @@
 				42ADD045473C0F1D2AEF4E8C /* AnnotationCanvasGeometry.swift in Sources */,
 				5B4E5FBE8732BB289A2BB5E0 /* AppCoordinator.swift in Sources */,
 				CE63113B23CA3C8210606911 /* AppDelegate.swift in Sources */,
+				6DA8F2895B4741A9A03901D5 /* AppNoticePresenter.swift in Sources */,
 				DE8DAC9B2A690E7A7A852C72 /* BackdropControlsView.swift in Sources */,
 				63B918EFA162FF87F7340A91 /* BackdropPanelController.swift in Sources */,
 				3D70A4DF10D934BC75844FD7 /* BackdropPreviewView.swift in Sources */,
@@ -457,6 +464,7 @@
 				CDD6FDEC2C20F9DD92CCCEDE /* EditorCanvasRenderer.swift in Sources */,
 				073EDF792011229EEBDB51C5 /* EditorCanvasView.swift in Sources */,
 				D7744AE520921FEAB0B3E0C6 /* EditorChromeViews.swift in Sources */,
+				C57D9FC8F61DE67CF3CB7436 /* EditorEnhancementProgressSheet.swift in Sources */,
 				BBAB86FEC5BBF24E965AFF0B /* EditorNoticePresenter.swift in Sources */,
 				34C271F30D966ACFEEE0BAA2 /* EditorTool.swift in Sources */,
 				37ABF321CBC2705255D33194 /* EditorToolbarController.swift in Sources */,

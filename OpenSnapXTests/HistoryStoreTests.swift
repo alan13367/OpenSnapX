@@ -109,6 +109,23 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(remainingIDs, [result.id])
     }
 
+    func testRecentReturnsNewestFirstWithLimit() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        for mode in [CaptureMode.region, .window, .display] as [CaptureMode] {
+            _ = try await store.create(from: CaptureResult(
+                image: try solidImage(width: 8, height: 8),
+                mode: mode,
+                createdAt: Date()
+            ))
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let recent = await store.recent(limit: 2)
+        XCTAssertEqual(recent.count, 2)
+        XCTAssertGreaterThanOrEqual(recent[0].manifest.createdAt, recent[1].manifest.createdAt)
+        let empty = await store.recent(limit: 0)
+        XCTAssertTrue(empty.isEmpty)
+    }
+
     func testStatisticsAndDeleteAllIncludeSavedHistory() async throws {
         let store = LocalHistoryStore(rootURL: root)
         _ = try await store.create(from: CaptureResult(

@@ -3,6 +3,9 @@ set -eu
 
 BUNDLE_ID="io.github.alan13367.OpenSnapX"
 POINTER="$HOME/Library/Containers/$BUNDLE_ID/Data/Library/Application Support/OpenSnapX/MCP/socket-path"
+# Shared rendezvous usable without container (Full Disk Access-gated) reads.
+# Must match UnixSocketMCPServer.sharedSocketURL(uid:) — fixed per-user name.
+SHARED_SOCKET="/tmp/$BUNDLE_ID/mcp-$(id -u).sock"
 
 read_socket_path() {
     [ -r "$POINTER" ] || return 1
@@ -11,6 +14,11 @@ read_socket_path() {
 }
 
 socket_file_is_ready() {
+    # Preferred path: fixed per-user socket, no pointer read required.
+    if [ -S "$SHARED_SOCKET" ]; then
+        SOCKET_PATH="$SHARED_SOCKET"
+        return 0
+    fi
     read_socket_path || return 1
     [ -S "$SOCKET_PATH" ]
 }
