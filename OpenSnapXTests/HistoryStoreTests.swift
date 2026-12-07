@@ -50,6 +50,22 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(thumbnail.height, 40)
     }
 
+    func testSavingWithTheSourceInMemoryRendersTheThumbnailFromIt() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let result = CaptureResult(image: try solidImage(width: 32, height: 24), mode: .region)
+        var session = try await store.create(from: result)
+        session.annotations.append(Annotation(kind: .redact, frame: CanvasRect(CGRect(x: 2, y: 2, width: 8, height: 8))))
+        // Black stands in for the source so the thumbnail shows which pixels were used.
+        let black = try solidImage(width: 32, height: 24, color: CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        try await store.save(session, source: ImagePayload(image: black))
+
+        let thumbnail = try await store.thumbnail(id: result.id).image
+        XCTAssertEqual(darkPixelCount(in: thumbnail), 32 * 24)
+        let (loaded, source) = try await store.load(id: result.id)
+        XCTAssertEqual(loaded.annotations.count, 1)
+        XCTAssertEqual(darkPixelCount(in: source.image), 0, "the stored capture is never rewritten")
+    }
+
     func testPNGEncodingStoresRetinaResolutionMetadata() throws {
         let data = try ImageCodec.data(
             from: solidImage(width: 32, height: 24),

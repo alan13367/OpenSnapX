@@ -325,8 +325,11 @@ enum ExportFormat: String, Codable, CaseIterable, Sendable {
 }
 
 struct ExportOptions: Codable, Equatable, Sendable {
+    /// The lowest quality that keeps full color detail; see `ImageCodec`.
+    static let defaultJPEGQuality = 0.95
+
     var format: ExportFormat = .png
-    var jpegQuality: Double = 0.9
+    var jpegQuality: Double = defaultJPEGQuality
     var flattenAnnotations = true
 
     var normalized: ExportOptions {

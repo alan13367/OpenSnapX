@@ -22,8 +22,8 @@ final class SettingsWindowController: NSWindowController {
     private let historyStorageLabel = NSTextField(labelWithString: "Calculating…")
     private let clearHistoryButton = NSButton(title: "Clear History…", target: nil, action: nil)
     private let exportFormat = NSPopUpButton()
-    private let jpegQuality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
-    private let jpegQualityLabel = NSTextField(labelWithString: "90%")
+    private let jpegQuality = NSSlider(value: 95, minValue: 10, maxValue: 100, target: nil, action: nil)
+    private let jpegQualityLabel = NSTextField(labelWithString: "95%")
     private var jpegQualitySeparator: NSView?
     private var jpegQualityRow: NSView?
     private let mcpEnabled = NSButton(checkboxWithTitle: "Enable local MCP for AI agents", target: nil, action: nil)
@@ -750,6 +750,22 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func selectSettingsPane(_ sender: NSToolbarItem) {
         showSettingsPane(sender.itemIdentifier)
+    }
+
+    /// What a rebuilt Settings window should keep from the one that was closed.
+    struct RestorableState {
+        let windowSize: CGSize
+        let pane: NSToolbarItem.Identifier
+    }
+
+    var restorableState: RestorableState? {
+        guard let window, let pane = window.toolbar?.selectedItemIdentifier else { return nil }
+        return RestorableState(windowSize: window.frame.size, pane: pane)
+    }
+
+    func restore(_ state: RestorableState) {
+        window?.setFrame(CGRect(origin: .zero, size: state.windowSize), display: false)
+        if settingsPanes[state.pane] != nil { showSettingsPane(state.pane) }
     }
 
     private func showSettingsPane(_ identifier: NSToolbarItem.Identifier) {

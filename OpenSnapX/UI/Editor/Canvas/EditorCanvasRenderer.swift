@@ -37,8 +37,10 @@ final class EditorCanvasRenderer {
 
     /// Draws into the current graphics context, which must be flipped
     /// (top-left origin) with one unit per canvas pixel.
-    func draw(in bounds: CGRect, visibleRect: CGRect, state: EditorCanvasRenderState) {
-        drawCanvasImage(image, in: bounds)
+    /// - Parameter includesImage: false when the capture is already on screen
+    ///   beneath this context (the editor shows it in its own layer).
+    func draw(in bounds: CGRect, visibleRect: CGRect, state: EditorCanvasRenderState, includesImage: Bool = true) {
+        if includesImage { drawCanvasImage(image, in: bounds) }
         let visibleAnnotations = state.annotations + (state.draft.map { [$0] } ?? [])
         // Effects sample the untouched capture, so they always sit underneath
         // vector annotations; the crop is an overlay drawn last.

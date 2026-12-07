@@ -241,7 +241,8 @@ final class AnnotationStyleBarController: NSViewController {
             colorGroup, widthGroup, patternControl, arrowControl, fillControl, cornerControl,
             counterGroup, textSection.view, textEffectPopup, effectControl, cropControl, removeCropButton, deleteButton
         ]
-        arrangeRows()
+        // `update(_:)` arranges the groups its context needs. Laying out all of
+        // them first would cost several times as much as the bar ever shows.
     }
 
     private static let insets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
@@ -337,7 +338,7 @@ final class AnnotationStyleBarController: NSViewController {
     /// Lays the visible groups out left to right with separators between
     /// them, starting a new row whenever the next group would overflow.
     private func arrangeRows() {
-        guard isViewLoaded else { return }
+        guard isViewLoaded, context != nil else { return }
         // Rebuild only when the layout can change; re-parenting a slider
         // mid-drag would end the drag.
         let signature = RowSignature(

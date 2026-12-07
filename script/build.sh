@@ -3,11 +3,25 @@ set -euo pipefail
 
 # Build only — does not quit or launch OpenSnapX.
 # For build + launch, use ./script/build_and_run.sh
+#
+# usage: ./script/build.sh [--release]
+# Debug is the default for development. Install the Release build: it is
+# optimized and carries no debugging or coverage instrumentation.
+
+CONFIGURATION="Debug"
+case "${1:-}" in
+  "") ;;
+  --release) CONFIGURATION="Release" ;;
+  *)
+    echo "usage: $0 [--release]" >&2
+    exit 2
+    ;;
+esac
 
 APP_NAME="OpenSnapX"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DERIVED_DATA="$ROOT_DIR/.build/DerivedData"
-APP_BUNDLE="$DERIVED_DATA/Build/Products/Debug/$APP_NAME.app"
+APP_BUNDLE="$DERIVED_DATA/Build/Products/$CONFIGURATION/$APP_NAME.app"
 SIGNING_ARGS=()
 
 cd "$ROOT_DIR"
@@ -45,9 +59,9 @@ fi
 xcodebuild \
   -project OpenSnapX.xcodeproj \
   -scheme OpenSnapX \
-  -configuration Debug \
+  -configuration "$CONFIGURATION" \
   -derivedDataPath "$DERIVED_DATA" \
   build \
-  "${SIGNING_ARGS[@]}"
+  ${SIGNING_ARGS[@]+"${SIGNING_ARGS[@]}"} # macOS's bash 3.2 rejects an empty array under set -u.
 
 echo "Built $APP_BUNDLE"

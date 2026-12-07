@@ -38,7 +38,7 @@ script/         # build.sh, build_and_run.sh
 - **UI on `@MainActor`.** Controllers and AppKit types stay main-actor; heavy work goes through `Sendable` service protocols.
 - **Protocol + concrete impl.** Prefer `any CaptureService`, `any HistoryStore`, `any MCPServer`, `any MCPToolHandling`, etc., so logic stays testable without UI.
 - **Coordinator owns flow.** `AppCoordinator` wires shortcuts, overlays, editor, history, permissions, and MCP start/stop/status. Don’t scatter capture or MCP lifecycle across unrelated controllers.
-- **Editor boundaries.** Under `UI/Editor`, `EditorWindowController` orchestrates session/services/undo; `EditorToolbarController` emits value-typed commands; `EditorCanvasView` owns input and annotation mutation; `EditorCanvasRenderer` only draws previews; `AnnotationCanvasGeometry` contains deterministic geometry; `UI/Editor/Style` owns the floating style bar, remembered per-tool styles (`EditorToolStyles`, sizes in points) and value-typed `AnnotationStyleEdit`s, coordinated by `EditorStyleSession`. Vector annotations are painted by the shared `Support/AnnotationPainter` in both the preview and the exporter so they cannot drift. Keep resize, backdrop, and text-formatting UI in their existing subcomponents rather than growing the window controller or canvas renderer.
+- **Editor boundaries.** Under `UI/Editor`, `EditorWindowController` orchestrates session/services/undo; `EditorToolbarController` emits value-typed commands; `EditorCanvasView` owns input and annotation mutation; `EditorCanvasRenderer` only draws previews (the capture itself is layer contents in `TiledImageView`, annotations go to `EditorAnnotationOverlayView` above it, so edits never redraw the capture); `AnnotationCanvasGeometry` contains deterministic geometry; `UI/Editor/Style` owns the floating style bar, remembered per-tool styles (`EditorToolStyles`, sizes in points) and value-typed `AnnotationStyleEdit`s, coordinated by `EditorStyleSession`. Vector annotations are painted by the shared `Support/AnnotationPainter` in both the preview and the exporter so they cannot drift. Keep resize, backdrop, and text-formatting UI in their existing subcomponents rather than growing the window controller or canvas renderer.
 - **History packages.** Editable captures are atomic `.opensnapx` directories (manifest + source PNG + annotations + optional OCR + thumbnail). Preserve that format when changing persistence.
 - **Sandbox.** App is sandboxed; only user-selected file read/write beyond the container, plus a temporary exception for the shared MCP rendezvous dir (`/tmp/io.github.alan13367.OpenSnapX`, socket `mcp-<uid>.sock`, mode `0600`). No network entitlements. Local MCP never uses TCP.
 - **Capture split.** Interactive capture uses `CaptureService`. Agent window capture uses `WindowCaptureService` (`ScreenCaptureService` implements both). MCP must not activate, focus, unminimize, or control other apps.
@@ -100,7 +100,8 @@ Agent-facing usage docs live in `.agents/skills/opensnapx-ocr/SKILL.md` — keep
 ## Build & test
 
 ```sh
-./script/build.sh              # regenerate project if needed, build
+./script/build.sh              # regenerate project if needed, build (Debug)
+./script/build.sh --release    # optimized build; use this one for installing and measuring
 ./script/build_and_run.sh     # build, stop existing process, open
 ./script/build_and_run.sh --verify # build, launch, confirm process is alive
 

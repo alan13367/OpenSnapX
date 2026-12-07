@@ -9,6 +9,12 @@ import CoreImage
 /// the box (rather than clamping the box edge), and the pixelate grid is
 /// anchored to the image's top-left corner no matter which region is rendered.
 enum AnnotationEffects {
+    /// Shared by the exporter and every editor, and created by the first effect
+    /// that is actually rendered: a `CIContext` boots Metal and its shader
+    /// archives, which costs several megabytes the app never gets back.
+    /// `CIContext` supports concurrent rendering; filter graphs are per request.
+    static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+
     /// Effect strength expressed in points. The values are the ones that were
     /// tuned on 1x displays; they are multiplied by the capture's display scale
     /// so a Retina capture hides text just as well as a 1x one.

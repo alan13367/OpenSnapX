@@ -1,6 +1,5 @@
 import AppKit
 import CoreGraphics
-import CoreImage
 import CoreText
 import Foundation
 
@@ -8,12 +7,9 @@ protocol ImageRenderer: Sendable {
     func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload
 }
 
-/// Class (not struct): `CIContext` is a reference type that is safe for
-/// concurrent use but not `Sendable`. A struct holding it would copy the
-/// reference on every pass and misrepresent value semantics.
-final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
-
+/// Stateless: blur and pixelate use `AnnotationEffects.sharedContext`, so
+/// creating a renderer is free until an effect is rendered.
+struct CoreGraphicsImageRenderer: ImageRenderer {
     func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload {
         try Task.checkCancellation()
         try ImageRenderGeometry.validate(session.manifest.outputPixelSize)
@@ -133,7 +129,7 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
                   from: fullImage,
                   region: visible,
                   strength: strength,
-                  context: ciContext
+                  context: AnnotationEffects.sharedContext
               ) else { return }
 
         func destination(_ rect: CGRect) -> CGRect {

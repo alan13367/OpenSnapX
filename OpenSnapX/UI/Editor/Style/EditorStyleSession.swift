@@ -15,7 +15,9 @@ extension SettingsStore: EditorStylePreferenceStore {}
 final class EditorStyleSession: NSObject, AnnotationStyleBarDelegate, EditorTextFormattingTarget {
     private let canvas: EditorCanvasView
     private let store: any EditorStylePreferenceStore
-    private let bar: AnnotationStyleBarController
+    /// Built when a tool or selection first needs it: constructing its controls
+    /// is a fifth of the time it takes to open an editor.
+    private var loadedBar: AnnotationStyleBarController?
     private let barContainer = StyleBarContainerView()
     private weak var hostView: NSView?
     private weak var scrollView: NSScrollView?
@@ -48,18 +50,24 @@ final class EditorStyleSession: NSObject, AnnotationStyleBarDelegate, EditorText
         self.styleScale = max(styleScale, 0.01)
         self.imageSize = imageSize
         styles = store.editorToolStyles
-        bar = AnnotationStyleBarController(recentFontFamilies: { [weak store] in
-            store?.editorToolStyles.recentFontFamilies ?? []
-        })
         super.init()
-        bar.textSection.target = self
-        bar.delegate = self
-        bar.loadViewIfNeeded()
-        barContainer.embed(bar.view)
         barContainer.isHidden = true
         hostView.addSubview(barContainer)
         canvas.styleScale = CGFloat(self.styleScale)
         applyToolStyleToCanvas()
+    }
+
+    private var bar: AnnotationStyleBarController {
+        if let loadedBar { return loadedBar }
+        let bar = AnnotationStyleBarController(recentFontFamilies: { [weak store] in
+            store?.editorToolStyles.recentFontFamilies ?? []
+        })
+        bar.textSection.target = self
+        bar.delegate = self
+        bar.loadViewIfNeeded()
+        barContainer.embed(bar.view)
+        loadedBar = bar
+        return bar
     }
 
     // MARK: Inputs from the editor
@@ -88,7 +96,7 @@ final class EditorStyleSession: NSObject, AnnotationStyleBarDelegate, EditorText
     func selectionChanged() { refresh() }
 
     func textFormattingChanged(_ style: RichTextStyle?) {
-        if let style { bar.textSection.update(style: style) }
+        if let style { loadedBar?.textSection.update(style: style) }
     }
 
     /// The image was resized: canvas pixels per point changed.
@@ -328,7 +336,7 @@ final class EditorStyleSession: NSObject, AnnotationStyleBarDelegate, EditorText
     /// Repositions the bar; call after scrolling, zooming or selection moves.
     func layout() {
         guard let hostView, let scrollView, !isSuppressed, !canvas.isInteracting, !canvas.isOCRSelectionActive,
-              let context = bar.context, makeContext() != nil, bar.hasVisibleControls else {
+              let bar = loadedBar, let context = bar.context, makeContext() != nil, bar.hasVisibleControls else {
             barContainer.isHidden = true
             return
         }

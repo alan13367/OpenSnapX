@@ -177,8 +177,8 @@ final class ExportService {
 @MainActor
 final class ExportAccessoryViewController: NSViewController {
     private let format = NSPopUpButton()
-    private let quality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
-    private let qualityLabel = NSTextField(labelWithString: "90%")
+    private let quality = NSSlider(value: 95, minValue: 10, maxValue: 100, target: nil, action: nil)
+    private let qualityLabel = NSTextField(labelWithString: "95%")
     private var controlsStack: NSStackView!
     private var qualityRow: NSStackView!
     private let onChange: (ExportOptions) -> Void

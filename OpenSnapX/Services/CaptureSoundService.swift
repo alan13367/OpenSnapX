@@ -7,15 +7,14 @@ protocol CaptureSoundPlaying: AnyObject {
 
 @MainActor
 final class SystemCaptureSoundPlayer: CaptureSoundPlaying {
-    private let sound: NSSound?
-
-    init() {
+    /// Loaded by the first capture, not at launch.
+    private lazy var sound: NSSound? = {
         let shutterPath = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Shutter.aif"
         let sound = NSSound(contentsOfFile: shutterPath, byReference: true)
             ?? NSSound(named: NSSound.Name("Tink"))
         sound?.volume = 0.16
-        self.sound = sound
-    }
+        return sound
+    }()
 
     func playCaptureSound() {
         guard let sound else { return }

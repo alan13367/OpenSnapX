@@ -85,6 +85,13 @@ final class CenteredClipView: NSClipView {
         if constrained.height > documentFrame.height {
             constrained.origin.y = documentFrame.midY - constrained.height / 2
         }
+        // Start the document on a whole screen pixel: in between, the compositor
+        // would blend every pixel of the capture with its neighbor.
+        if constrained.width > 0, frame.width > 0 {
+            let pixelsPerUnit = frame.width / constrained.width * (window?.backingScaleFactor ?? 2)
+            constrained.origin.x = (constrained.origin.x * pixelsPerUnit).rounded() / pixelsPerUnit
+            constrained.origin.y = (constrained.origin.y * pixelsPerUnit).rounded() / pixelsPerUnit
+        }
         return constrained
     }
 }

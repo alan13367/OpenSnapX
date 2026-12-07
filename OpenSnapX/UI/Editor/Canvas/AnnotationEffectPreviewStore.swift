@@ -1,15 +1,12 @@
 import AppKit
-import CoreImage
 
 protocol AnnotationEffectPreviewRendering: Sendable {
     func render(source: ImagePayload, kind: AnnotationKind, region: CGRect, strength: AnnotationEffects.Strength) throws -> ImagePayload?
 }
 
-final class CoreImageEffectPreviewRenderer: AnnotationEffectPreviewRendering, @unchecked Sendable {
-    // CIContext supports concurrent rendering. The filter graphs are per-request.
-    private let context = CIContext(options: [.cacheIntermediates: false])
+struct CoreImageEffectPreviewRenderer: AnnotationEffectPreviewRendering {
     func render(source: ImagePayload, kind: AnnotationKind, region: CGRect, strength: AnnotationEffects.Strength) throws -> ImagePayload? {
-        guard let effect = AnnotationEffects.render(kind: kind, from: source.image, region: region, strength: strength, context: context) else { return nil }
+        guard let effect = AnnotationEffects.render(kind: kind, from: source.image, region: region, strength: strength, context: AnnotationEffects.sharedContext) else { return nil }
         // Materialize the filtered pixels on the worker, not during AppKit drawing.
         let preview = try ImageCodec.thumbnail(from: effect.image, maximumPixelSize: 2048)
         return ImageCodec.detachedCopy(of: preview).map { ImagePayload(image: $0) }

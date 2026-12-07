@@ -34,7 +34,7 @@ enum CaptureOverlayGeometry {
 final class CaptureOverlayController {
     private var windows: [NSPanel] = []
     private var views: [CaptureOverlayView] = []
-    private var frozenBackgrounds: [FrozenScreenView] = []
+    private var frozenBackgrounds: [ImageLayerView] = []
     private var candidates: [WindowCandidate] = []
     private var activeMode: CaptureMode = .region
     private var continuation: CheckedContinuation<OverlaySelection, Error>?
@@ -94,15 +94,18 @@ final class CaptureOverlayController {
                     let host = NSView(frame: CGRect(origin: .zero, size: screen.frame.size))
                     host.autoresizesSubviews = true
                     if let frozenFrame {
-                        let background = FrozenScreenView(
+                        let background = ImageLayerView(
                             image: frozenFrame.image,
-                            pixelScale: screen.backingScaleFactor,
+                            magnificationFilter: .nearest,
                             frame: host.bounds
                         )
                         background.autoresizingMask = [.width, .height]
                         host.addSubview(background)
                         frozenBackgrounds.append(background)
                     }
+                    view.chrome.frame = host.bounds
+                    view.chrome.autoresizingMask = [.width, .height]
+                    host.addSubview(view.chrome)
                     view.frame = host.bounds
                     view.autoresizingMask = [.width, .height]
                     host.addSubview(view)
@@ -175,6 +178,8 @@ final class CaptureOverlayController {
         views.forEach { $0.releaseFrozenContent() }
         frozenBackgrounds.forEach { $0.releaseImage() }
         windows.forEach { $0.orderOut(nil); $0.contentView = nil; $0.close() }
+        // The window server keeps the frames until it hears they are gone.
+        if !windows.isEmpty { CATransaction.flush() }
         windows.removeAll()
         views.removeAll()
         frozenBackgrounds.removeAll()
@@ -210,6 +215,10 @@ private final class CaptureOverlayView: NSView {
     /// Pixel source for the loupe; nil when the screen is not frozen.
     private var frozenImage: CGImage?
     private let loupe = CaptureLoupeView()
+    /// Sits directly below this view in the overlay window.
+    let chrome = CaptureSelectionChromeView(frame: .zero)
+    private let primaryHint = CaptureHintView()
+    private let secondaryHint = CaptureHintView()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -230,6 +239,8 @@ private final class CaptureOverlayView: NSView {
         self.desktopFrame = desktopFrame
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
         wantsLayer = true
+        addSubview(primaryHint)
+        addSubview(secondaryHint)
         addSubview(loupe)
     }
 
@@ -251,6 +262,12 @@ private final class CaptureOverlayView: NSView {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(self)
         window?.invalidateCursorRects(for: self)
+        updateChrome()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateChrome()
     }
 
     override func resetCursorRects() {
@@ -321,7 +338,8 @@ private final class CaptureOverlayView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { dragAnchor = nil }
+        // Cleared first: publishing the selection updates the hints right away.
+        dragAnchor = nil
         let isValidSelection = screenSelection.width >= 2 && screenSelection.height >= 2
         let shouldCaptureNewSelection = !isMoving && isValidSelection
         let shouldCaptureExistingSelection = isMoving && !didMove && isValidSelection
@@ -352,43 +370,44 @@ private final class CaptureOverlayView: NSView {
         }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+    /// Moves the dimming, outline and hints to match the current selection.
+    private func updateChrome() {
+        guard let window else { return }
+        let selection = screenSelection.isEmpty ? nil : window.convertFromScreen(screenSelection)
+        let generalHintPoint = CGPoint(x: bounds.midX, y: bounds.maxY - 44)
         if mode == .window {
-            drawWindowSelection()
+            chrome.update(.window(selection))
+            secondaryHint.isHidden = true
+            primaryHint.show(
+                selection == nil
+                    ? "Move over a window • Space selects an area • Esc cancels"
+                    : "Click to capture • Space selects an area • Esc cancels",
+                centeredAt: generalHintPoint
+            )
             return
         }
 
-        let selection = localFrame(for: screenSelection)
-        NSColor.black.withAlphaComponent(0.36).setFill()
-        let dim = NSBezierPath(rect: bounds)
-        if !screenSelection.isEmpty {
-            dim.appendRect(selection)
-            dim.windingRule = .evenOdd
-        }
-        dim.fill()
-
-        guard !screenSelection.isEmpty else {
-            if containsMouse {
-                drawHint("Drag across any display • Space selects a window • Esc cancels", at: CGPoint(x: bounds.midX, y: bounds.maxY - 44))
-            }
+        chrome.update(.region(selection))
+        primaryHint.isHidden = true
+        secondaryHint.isHidden = true
+        guard containsMouse else { return }
+        guard let selection else {
+            primaryHint.show(
+                "Drag across any display • Space selects a window • Esc cancels",
+                centeredAt: generalHintPoint
+            )
             return
         }
-        NSColor.controlAccentColor.setStroke()
-        let outline = NSBezierPath(rect: selection.insetBy(dx: -0.5, dy: -0.5))
-        outline.lineWidth = 2
-        outline.stroke()
-        drawHandles(for: selection)
-        if containsMouse,
-           let visibleSelection = CaptureOverlayGeometry.visibleSelection(
-               selection,
-               within: bounds
-           ) {
-            let dimensions = selectionDimensionsText
-            let hintX = min(max(visibleSelection.midX, 80), bounds.maxX - 80)
-            drawHint(dimensions, at: CGPoint(x: hintX, y: max(24, visibleSelection.minY - 24)))
-            drawHint(dragAnchor != nil ? "Release to capture • Esc cancels" : "Arrow keys adjust • ↩ captures • Esc cancels", at: CGPoint(x: hintX, y: min(bounds.maxY - 24, visibleSelection.maxY + 30)))
-        }
+        guard let visible = CaptureOverlayGeometry.visibleSelection(
+            convert(selection, from: nil),
+            within: bounds
+        ) else { return }
+        let hintX = min(max(visible.midX, 80), bounds.maxX - 80)
+        primaryHint.show(selectionDimensionsText, centeredAt: CGPoint(x: hintX, y: max(24, visible.minY - 24)))
+        secondaryHint.show(
+            dragAnchor != nil ? "Release to capture • Esc cancels" : "Arrow keys adjust • ↩ captures • Esc cancels",
+            centeredAt: CGPoint(x: hintX, y: min(bounds.maxY - 24, visible.maxY + 30))
+        )
     }
 
     /// Selection size in physical pixels, at the highest scale among the displays it spans.
@@ -398,38 +417,6 @@ private final class CaptureOverlayView: NSView {
             .map(\.backingScaleFactor)
             .max() ?? captureScreen.backingScaleFactor
         return "\(Int((screenSelection.width * scale).rounded())) × \(Int((screenSelection.height * scale).rounded()))"
-    }
-
-    private func drawWindowSelection() {
-        NSColor.black.withAlphaComponent(0.16).setFill()
-        NSBezierPath(rect: bounds).fill()
-
-        let selection = localFrame(for: screenSelection)
-        if !screenSelection.isEmpty, selection.intersects(bounds) {
-            let highlight = NSBezierPath(roundedRect: selection, xRadius: 10, yRadius: 10)
-            NSColor.systemBlue.withAlphaComponent(0.42).setFill()
-            highlight.fill()
-            NSColor.systemBlue.withAlphaComponent(0.95).setStroke()
-            highlight.lineWidth = 2
-            highlight.stroke()
-        }
-
-        drawHint(
-            screenSelection.isEmpty
-                ? "Move over a window • Space selects an area • Esc cancels"
-                : "Click to capture • Space selects an area • Esc cancels",
-            at: CGPoint(x: bounds.midX, y: bounds.maxY - 44)
-        )
-    }
-
-    private func drawHandles(for selection: CGRect) {
-        NSColor.white.setFill()
-        let points = [
-            CGPoint(x: selection.minX, y: selection.minY), CGPoint(x: selection.midX, y: selection.minY), CGPoint(x: selection.maxX, y: selection.minY),
-            CGPoint(x: selection.minX, y: selection.midY), CGPoint(x: selection.maxX, y: selection.midY),
-            CGPoint(x: selection.minX, y: selection.maxY), CGPoint(x: selection.midX, y: selection.maxY), CGPoint(x: selection.maxX, y: selection.maxY)
-        ]
-        for point in points { NSBezierPath(ovalIn: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8)).fill() }
     }
 
     private static let precisionCursor: NSCursor = {
@@ -462,23 +449,6 @@ private final class CaptureOverlayView: NSView {
         image.isTemplate = false
         return NSCursor(image: image, hotSpot: center)
     }()
-
-    private func drawHint(_ text: String, at point: CGPoint) {
-        guard CaptureOverlayGeometry.isValidHintPoint(point) else { return }
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor.labelColor
-        ]
-        let size = text.size(withAttributes: attributes)
-        let frame = CGRect(x: point.x - size.width / 2 - 10, y: point.y - size.height / 2 - 5, width: size.width + 20, height: size.height + 10)
-        guard frame.minX.isFinite,
-              frame.minY.isFinite,
-              frame.width.isFinite,
-              frame.height.isFinite else { return }
-        NSColor.windowBackgroundColor.withAlphaComponent(0.94).setFill()
-        NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8).fill()
-        text.draw(at: CGPoint(x: frame.minX + 10, y: frame.minY + 5), withAttributes: attributes)
-    }
 
     private func nudgeSelection(keyCode: UInt16, amount: CGFloat) {
         guard !screenSelection.isEmpty else { return }
@@ -518,15 +488,17 @@ private final class CaptureOverlayView: NSView {
 
     func showHoveredWindow(_ candidate: WindowCandidate?) {
         guard mode == .window else { return }
+        // Most pointer moves stay inside the same window.
+        if let hoveredWindow, hoveredWindow.id == candidate?.id, screenSelection == candidate?.frame { return }
         hoveredWindow = candidate
         screenSelection = candidate?.frame ?? .zero
-        needsDisplay = true
+        updateChrome()
     }
 
     func showRegionSelection(_ selection: CGRect) {
         guard mode != .window else { return }
         screenSelection = selection
-        needsDisplay = true
+        updateChrome()
         updateLoupe(atScreenPoint: NSEvent.mouseLocation)
     }
 
@@ -577,19 +549,13 @@ private final class CaptureOverlayView: NSView {
         }
         updateLoupe(atScreenPoint: NSEvent.mouseLocation)
         window?.invalidateCursorRects(for: self)
-        needsDisplay = true
+        updateChrome()
     }
 
     private func candidate(at windowPoint: CGPoint) -> WindowCandidate? {
         guard let window else { return nil }
         let screenPoint = window.convertPoint(toScreen: windowPoint)
         return WindowSelectionEngine.frontmostCandidate(at: screenPoint, in: candidates)
-    }
-
-    private func localFrame(for screenRect: CGRect) -> CGRect {
-        guard let window else { return .zero }
-        let windowRect = window.convertFromScreen(screenRect)
-        return convert(windowRect, from: nil)
     }
 
     private func clampedLocalPoint(_ point: CGPoint) -> CGPoint {
@@ -620,8 +586,8 @@ private final class CaptureOverlayView: NSView {
         return result
     }
 
+    /// The controller shows the selection on every display, including this one.
     private func publishSelection() {
-        needsDisplay = true
         onSelectionChanged?(screenSelection)
     }
 

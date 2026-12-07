@@ -49,6 +49,8 @@ final class AppCoordinator: NSObject {
     private var onboardingController: OnboardingWindowController?
     private var settingsController: SettingsWindowController?
     private var historyController: HistoryWindowController?
+    private var settingsWindowState: SettingsWindowController.RestorableState?
+    private var historyWindowSize: CGSize?
     private var editorControllers: [UUID: EditorWindowController] = [:]
     private var latestEditorID: UUID?
     private var textReviewControllers: [UUID: TextReviewWindowController] = [:]
@@ -311,6 +313,8 @@ final class AppCoordinator: NSObject {
     /// on the frozen frames, then crop. The snapshot lives only inside this function so
     /// its frames are released as soon as the selection finishes or is cancelled.
     private func captureFrozenSelection(mode: CaptureMode) async throws -> CaptureResult {
+        // The overlay needs the frames and the window list; ask for both at once.
+        async let windows = mode == .region ? captureService.availableWindows() : []
         var snapshot: DesktopSnapshot?
         do {
             snapshot = try await captureService.captureDesktopSnapshot(includeCursor: settings.includeCursor)
@@ -319,7 +323,7 @@ final class AppCoordinator: NSObject {
             logger.error("Freeze failed, selecting on the live screen: \(error.localizedDescription, privacy: .public)")
             snapshot = nil
         }
-        let candidates = mode == .region ? try await captureService.availableWindows() : []
+        let candidates = try await windows
         let selection = try await overlayController.select(
             mode: mode,
             candidates: candidates,
@@ -524,6 +528,9 @@ final class AppCoordinator: NSObject {
             }
         }
         controller.onDelete = { [weak self] ids in self?.deleteHistory(ids: ids) }
+        if historyController == nil, let historyWindowSize {
+            controller.window?.setFrame(CGRect(origin: .zero, size: historyWindowSize), display: false)
+        }
         historyController = controller
         controller.show()
         Task { await refreshHistoryWindow(controller) }
@@ -547,6 +554,7 @@ final class AppCoordinator: NSObject {
             installAgentSkill: { [weak self] in self?.installAgentSkill() },
             copyMCPConfiguration: { [weak self] in self?.copyMCPConfiguration() }
         )
+        if settingsController == nil, let settingsWindowState { controller.restore(settingsWindowState) }
         settingsController = controller
         controller.updateMCPStatus(mcpPresentationStatus)
         controller.show()
@@ -801,6 +809,24 @@ final class AppCoordinator: NSObject {
         }
     }
 
+    /// Settings, History and Onboarding are opened rarely but hold megabytes of
+    /// views and thumbnails, so a closed one is rebuilt the next time it is needed.
+    private func releaseController(of closedWindow: NSWindow) {
+        // After the current event: the controller may be the one closing its window.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closedWindow.isVisible else { return }
+            if closedWindow === self.settingsController?.window {
+                self.settingsWindowState = self.settingsController?.restorableState
+                self.settingsController = nil
+            } else if closedWindow === self.historyController?.window {
+                self.historyWindowSize = closedWindow.frame.size
+                self.historyController = nil
+            } else if closedWindow === self.onboardingController?.window {
+                self.onboardingController = nil
+            }
+        }
+    }
+
     @objc private func windowClosed(_ notification: Notification) {
         if let closedWindow = notification.object as? NSWindow,
            let closedEditor = editorControllers.first(where: { $0.value.window === closedWindow }) {
@@ -810,6 +836,7 @@ final class AppCoordinator: NSObject {
                 latestEditorID = nil
             }
         }
+        if let closedWindow = notification.object as? NSWindow { releaseController(of: closedWindow) }
         Task {
             try? await Task.sleep(for: .milliseconds(100))
             let hasRegularWindow = NSApp.windows.contains { $0.isVisible && !($0 is NSPanel && $0.styleMask.contains(.nonactivatingPanel)) }

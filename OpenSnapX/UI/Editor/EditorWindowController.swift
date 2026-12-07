@@ -62,7 +62,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private var enhancementProgressWindow: NSPanel?
     private var isDiscardingCapture = false
     private var isPreparingEnhancement = false
-    private var displayedCanvasMagnification: CGFloat = 1
     private let stylePreferenceStore: any EditorStylePreferenceStore
     private var styleSession: EditorStyleSession?
     private var undoCoalescer = UndoCoalescer()
@@ -210,12 +209,20 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         )
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSUndoManagerDidUndoChange, object: nil)
         NotificationCenter.default.removeObserver(self, name: NSNotification.Name.NSUndoManagerDidRedoChange, object: nil)
+        // Once the window is gone, take the capture away from the window server,
+        // which otherwise keeps tens of megabytes alive per closed editor.
+        let canvas = self.canvas
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            canvas.releaseContent()
+            CATransaction.flush()
+        }
         guard !isDiscardingCapture, retainsCaptureInHistory else { return }
         let session = self.session
+        let sourceImage = self.sourceImage
         Task {
             guard (try? await waitForInitialPersistence()) != nil else { return }
             do {
-                try await historyStore.save(session)
+                try await historyStore.save(session, source: ImagePayload(image: sourceImage))
                 onSessionSaved(session.id)
             } catch {
                 logger.error("Final editor save failed: \(error.localizedDescription, privacy: .private)")
@@ -403,12 +410,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 
     private func updateZoom() {
-        let magnification = scrollView.magnification
-        toolbar.updateZoom(magnification)
-        if abs(magnification - displayedCanvasMagnification) > 0.0001 {
-            displayedCanvasMagnification = magnification
-            canvas.needsDisplay = true
-        }
+        toolbar.updateZoom(scrollView.magnification)
     }
 
     private func applyImageResize(to requestedSize: CGSize) {
@@ -1031,7 +1033,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                   (try? await waitForInitialPersistence()) != nil,
                   !Task.isCancelled else { return }
             do {
-                try await historyStore.save(session)
+                try await historyStore.save(session, source: ImagePayload(image: sourceImage))
                 guard !Task.isCancelled else { return }
                 onSessionSaved(session.id)
             } catch is CancellationError { }
@@ -1062,7 +1064,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         persistTask = nil
         guard retainsCaptureInHistory, !isDiscardingCapture else { return }
         guard (try? await waitForInitialPersistence()) != nil else { return }
-        do { try await historyStore.save(session) }
+        do { try await historyStore.save(session, source: ImagePayload(image: sourceImage)) }
         catch { logger.error("Editor termination save failed: \(error.localizedDescription, privacy: .private)") }
     }
 

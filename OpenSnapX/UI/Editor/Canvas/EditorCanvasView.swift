@@ -35,7 +35,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             if tool != .select { setSelection([]) }
             hoveredID = nil
             window?.invalidateCursorRects(for: self)
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
         }
     }
     /// Style for new annotations, in canvas pixels.
@@ -53,13 +53,13 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
                 setSelection(selectedIDs.intersection(existing))
             }
             if let hoveredID, !existing.contains(hoveredID) { self.hoveredID = nil }
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
         }
     }
     var ocrResults: [OCRResult] {
         didSet {
             selectedOCRIDs.removeAll()
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
         }
     }
     var isOCRSelectionActive = false {
@@ -67,7 +67,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             selectedOCRIDs.removeAll()
             ocrSelectionRect = nil
             if isOCRSelectionActive { setSelection([]) }
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
             onOverlayLayoutChanged?()
         }
     }
@@ -85,10 +85,12 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
     private(set) var selectedIDs = Set<UUID>()
 
     private let renderer: EditorCanvasRenderer
+    private let imageView: TiledImageView
+    private let annotationOverlay = EditorAnnotationOverlayView()
     private var draft: Annotation?
     private var interaction: Interaction = .none
     private var hoveredID: UUID? {
-        didSet { if oldValue != hoveredID { needsDisplay = true } }
+        didSet { if oldValue != hoveredID { setNeedsAnnotationDisplay() } }
     }
     private var marquee: CGRect?
     private var ocrDragStart: CGPoint?
@@ -131,11 +133,16 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         displayScale: Double = 1
     ) {
         renderer = EditorCanvasRenderer(image: image, displayScale: displayScale)
+        imageView = TiledImageView(image: image, frame: CGRect(origin: .zero, size: canvasSize))
         self.annotations = annotations
         self.ocrResults = ocrResults
         super.init(frame: CGRect(origin: .zero, size: canvasSize))
         wantsLayer = true
-        renderer.onPreviewReady = { [weak self] in self?.needsDisplay = true }
+        addSubview(imageView)
+        annotationOverlay.drawContent = { [weak self] in self?.drawAnnotationOverlay() }
+        addSubview(annotationOverlay)
+        updateVisibleRegion()
+        renderer.onPreviewReady = { [weak self] in self?.setNeedsAnnotationDisplay() }
         setAccessibilityRole(.image)
         setAccessibilityLabel("Screenshot annotation canvas")
         setAccessibilityHelp("Draw with the selected tool. Press V for Select, A for Arrow, R for Rectangle, T for Text.")
@@ -170,8 +177,9 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         self.annotations = annotations
         setFrameSize(canvasSize)
         setBoundsSize(canvasSize)
+        updateVisibleRegion()
         onSelectionChanged?(selectedAnnotations)
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     func replaceEdits(annotations: [Annotation], ocrResults: [OCRResult], isOCRSelectionActive: Bool) {
@@ -188,14 +196,24 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
     func setSelection(_ ids: Set<UUID>) {
         guard ids != selectedIDs else { return }
         selectedIDs = ids
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
         onSelectionChanged?(selectedAnnotations)
         notifyTextFormatting()
         onOverlayLayoutChanged?()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
+    // MARK: Drawing
+
+    /// Redraws annotations and selection chrome. The capture underneath lives
+    /// in its own layer and is not touched.
+    private func setNeedsAnnotationDisplay() {
+        let hasContent = !annotations.isEmpty || draft != nil || marquee != nil || isOCRSelectionActive
+        // Hidden views own no bitmap, so an unedited capture costs only its image.
+        annotationOverlay.isHidden = !hasContent
+        if hasContent { annotationOverlay.needsDisplay = true }
+    }
+
+    private func drawAnnotationOverlay() {
         let showsCropGuides: Bool
         if case .transforming = interaction, selectedAnnotations.contains(where: { $0.kind == .crop }) {
             showsCropGuides = true
@@ -215,7 +233,86 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             selectedOCRIDs: selectedOCRIDs,
             ocrSelectionRect: ocrSelectionRect,
             showsCropGuides: showsCropGuides
-        ))
+        ), includesImage: false)
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        center.removeObserver(self, name: NSView.frameDidChangeNotification, object: nil)
+        if let clipView = superview as? NSClipView {
+            clipView.postsBoundsChangedNotifications = true
+            clipView.postsFrameChangedNotifications = true
+            for name in [NSView.boundsDidChangeNotification, NSView.frameDidChangeNotification] {
+                center.addObserver(self, selector: #selector(updateVisibleRegion), name: name, object: clipView)
+            }
+        }
+        updateVisibleRegion()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateVisibleRegion()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateVisibleRegion()
+    }
+
+    /// Keeps the overlay exactly over the visible part of the canvas, so its
+    /// bitmap is bounded by the window instead of growing with the zoom level.
+    @objc private func updateVisibleRegion() {
+        // Unclipped or detached views report a visible rect far beyond their bounds.
+        guard superview != nil else { return }
+        let currentMagnification = magnification
+        let pixelsPerUnit = currentMagnification * (window?.backingScaleFactor ?? 2)
+        let visible = visibleRect.intersection(bounds)
+        // On whole screen pixels like the image below, so the overlay's bitmap
+        // is never stretched by a fraction of a pixel.
+        let region = Self.snapped(visible.isEmpty ? bounds : visible, pixelsPerUnit: pixelsPerUnit)
+        let isResized = annotationOverlay.frame != region
+        if isResized {
+            annotationOverlay.frame = region
+            // Overlay coordinates are canvas coordinates.
+            annotationOverlay.bounds = region
+        }
+        if isResized || currentMagnification != displayedMagnification {
+            displayedMagnification = currentMagnification
+            setNeedsAnnotationDisplay()
+        }
+        // A whole number of screen pixels, so contents of that size map one to
+        // one. Moves the far edges by at most half a screen pixel.
+        let displaySize = PixelSize(
+            width: max(1, Int((bounds.width * pixelsPerUnit).rounded())),
+            height: max(1, Int((bounds.height * pixelsPerUnit).rounded()))
+        )
+        let frame = CGRect(
+            x: 0, y: 0,
+            width: CGFloat(displaySize.width) / pixelsPerUnit,
+            height: CGFloat(displaySize.height) / pixelsPerUnit
+        )
+        if imageView.frame != frame { imageView.frame = frame }
+        imageView.layoutTiles(visible: region, displaySize: displaySize)
+    }
+
+    private static func snapped(_ rect: CGRect, pixelsPerUnit: CGFloat) -> CGRect {
+        func snap(_ value: CGFloat) -> CGFloat { (value * pixelsPerUnit).rounded() / pixelsPerUnit }
+        let origin = CGPoint(x: snap(rect.minX), y: snap(rect.minY))
+        return CGRect(
+            origin: origin,
+            size: CGSize(width: snap(rect.maxX) - origin.x, height: snap(rect.maxY) - origin.y)
+        )
+    }
+
+    /// Detaches the capture from the compositor. Called when the editor closes.
+    func releaseContent() {
+        imageView.releaseImage()
+        imageView.removeFromSuperview()
+        annotationOverlay.drawContent = nil
+        annotationOverlay.releaseSurfaces()
+        annotationOverlay.removeFromSuperview()
     }
 
     // MARK: Mouse
@@ -231,7 +328,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
                 in: ocrResults,
                 bounds: bounds
             ).map { [$0.id] } ?? [])
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
             return
         }
 
@@ -323,7 +420,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         draft = newDraft
         interaction = .drawing(start: point)
         beginInteraction()
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -332,7 +429,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             let selection = AnnotationCanvasGeometry.rect(from: start, to: point)
             ocrSelectionRect = selection
             selectedOCRIDs = Set(ocrResults.filter { AnnotationCanvasGeometry.ocrFrame(for: $0, in: bounds).intersects(selection) }.map(\.id))
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
             return
         }
         let flags = event.modifierFlags
@@ -365,7 +462,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             // Update the highlight live; listeners hear about it on mouse-up.
             selectedIDs = base.union(touched)
         }
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -381,7 +478,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             }
             ocrDragStart = nil
             ocrSelectionRect = nil
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
             return
         }
 
@@ -408,7 +505,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         }
         optionDragDuplicated = false
         endInteraction()
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     private func beginInteraction() {
@@ -438,7 +535,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
             selectOnlyOnClick: selectOnlyOnClick,
             duplicatesOnDrag: duplicatesOnDrag
         )
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     /// Option-drag: leave the originals where they are and move fresh copies.
@@ -964,7 +1061,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         guard changed else { return false }
         if let editingTextID, selectedIDs.contains(editingTextID) {
             // Recorded together with the typing when editing ends.
-            needsDisplay = true
+            setNeedsAnnotationDisplay()
         } else {
             onAnnotationsChanged?(annotations, AnnotationChange(actionName: edit.actionName, coalescingKey: coalescingKey))
         }
@@ -1036,7 +1133,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         if window?.firstResponder is NSTextView { window?.makeFirstResponder(self) }
         notifyTextFormatting()
         onOverlayLayoutChanged?()
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     private func beginTextEditing(annotationID: UUID, selectAll: Bool, isNew: Bool = false) {
@@ -1104,7 +1201,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         resizeTextEditorToFit()
         notifyTextFormatting()
         onOverlayLayoutChanged?()
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     /// After a style-bar control is used mid-typing, put the caret back.
@@ -1153,7 +1250,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         if let first = document.runs.first?.style {
             editor.insertionPointColor = first.foregroundColor.nsColor
         }
-        needsDisplay = true
+        setNeedsAnnotationDisplay()
     }
 
     private func resizeTextEditorToFit() {
@@ -1381,6 +1478,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         screenPoints / max(magnification, 0.01)
     }
 
+    private var displayedMagnification: CGFloat = 1
     private var hoverTrackingArea: NSTrackingArea?
     private var currentCursor = NSCursor.arrow
 

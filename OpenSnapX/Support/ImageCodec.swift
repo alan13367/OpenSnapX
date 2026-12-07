@@ -11,9 +11,10 @@ enum ImageCodec {
     static func data(
         from image: CGImage,
         format: ExportFormat,
-        quality: Double = 0.9,
+        quality: Double = ExportOptions.defaultJPEGQuality,
         dpi: Double? = nil
     ) throws -> Data {
+        if format == .png, let png = ParallelPNGEncoder.data(from: image, dpi: dpi) { return png }
         let quality = min(max(quality, 0.1), 1)
         let data = NSMutableData()
         let type = format == .png ? UTType.png.identifier : UTType.jpeg.identifier
@@ -53,9 +54,13 @@ enum ImageCodec {
         _ image: CGImage,
         to url: URL,
         format: ExportFormat,
-        quality: Double = 0.9,
+        quality: Double = ExportOptions.defaultJPEGQuality,
         dpi: Double? = nil
     ) throws {
+        if format == .png, let png = ParallelPNGEncoder.data(from: image, dpi: dpi) {
+            try png.write(to: url)
+            return
+        }
         let quality = min(max(quality, 0.1), 1)
         let type = format == .png ? UTType.png.identifier : UTType.jpeg.identifier
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL, type as CFString, 1, nil) else {
@@ -110,8 +115,17 @@ enum ImageCodec {
               ) else {
             throw OpenSnapXError.captureFailed("Could not resize the image.")
         }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let isReduction = width <= image.width && height <= image.height
+        if !isReduction || !PixelReader.copy(
+            image, scaledTo: width, height,
+            destination: context.data!, bytesPerRow: context.bytesPerRow,
+            colorSpace: bitmapColorSpace(for: image),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        ) {
+            context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
         guard let resized = context.makeImage() else {
             throw OpenSnapXError.captureFailed("Could not finish resizing the image.")
         }
@@ -183,36 +197,49 @@ enum ImageCodec {
     static func visibleBounds(of image: CGImage) -> CGRect? {
         let width = image.width
         let height = image.height
+        let bytesPerRow = width * 4
         guard width > 0, height > 0,
-              let context = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width,
-                space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+              let memory = ScratchMemory(byteCount: bytesPerRow * height),
+              PixelReader.copy(
+                  image,
+                  to: memory.bytes,
+                  bytesPerRow: bytesPerRow,
+                  colorSpace: bitmapColorSpace(for: image),
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
               ) else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let data = context.data else { return nil }
-        let bytesPerRow = context.bytesPerRow
-        let alpha = data.assumingMemoryBound(to: UInt8.self)
+        defer { withExtendedLifetime(memory) {} }
+        let pixels = UnsafeRawPointer(memory.bytes)
+        // Alpha is the last byte of each pixel in memory.
+        let alphaMask = UInt32(bigEndian: 0x0000_00FF)
+        let alphaPairMask = UInt64(alphaMask) << 32 | UInt64(alphaMask)
 
-        func rowIsClear(_ y: Int) -> Bool {
-            let row = alpha + y * bytesPerRow
-            for x in 0..<width where row[x] != 0 { return false }
-            return true
+        // Rows are scanned front to back (never column by column) to stay
+        // sequential in memory, and only as far as the margin found so far.
+        func firstVisible(inRow y: Int, before limit: Int) -> Int {
+            let row = pixels + y * bytesPerRow
+            var x = 0
+            while x + 2 <= limit,
+                  row.loadUnaligned(fromByteOffset: x * 4, as: UInt64.self) & alphaPairMask == 0 { x += 2 }
+            while x < limit, row.load(fromByteOffset: x * 4, as: UInt32.self) & alphaMask == 0 { x += 1 }
+            return x
         }
-        func columnIsClear(_ x: Int, rows: ClosedRange<Int>) -> Bool {
-            for y in rows where alpha[y * bytesPerRow + x] != 0 { return false }
-            return true
+        func lastVisible(inRow y: Int, after limit: Int) -> Int {
+            let row = pixels + y * bytesPerRow
+            var x = width - 1
+            while x - 1 > limit,
+                  row.loadUnaligned(fromByteOffset: (x - 1) * 4, as: UInt64.self) & alphaPairMask == 0 { x -= 2 }
+            while x > limit, row.load(fromByteOffset: x * 4, as: UInt32.self) & alphaMask == 0 { x -= 1 }
+            return x
         }
 
-        guard let top = (0..<height).first(where: { !rowIsClear($0) }),
-              let bottom = (0..<height).reversed().first(where: { !rowIsClear($0) }) else { return nil }
-        let rows = top...bottom
-        let left = (0..<width).first { !columnIsClear($0, rows: rows) } ?? 0
-        let right = (0..<width).reversed().first { !columnIsClear($0, rows: rows) } ?? width - 1
+        guard let top = (0..<height).first(where: { firstVisible(inRow: $0, before: width) < width }),
+              let bottom = (0..<height).last(where: { firstVisible(inRow: $0, before: width) < width }) else { return nil }
+        var left = width
+        var right = -1
+        for y in top...bottom {
+            left = firstVisible(inRow: y, before: left)
+            right = lastVisible(inRow: y, after: right)
+        }
         return CGRect(x: left, y: top, width: right - left + 1, height: bottom - top + 1)
     }
 
@@ -224,7 +251,8 @@ enum ImageCodec {
               image.alphaInfo != .noneSkipLast,
               let bounds = visibleBounds(of: image),
               bounds.size != CGSize(width: image.width, height: image.height) else { return image }
-        return image.cropping(to: bounds) ?? image
+        // Detached: a cropping view would keep the padded window capture alive.
+        return detachedCrop(of: image, to: bounds) ?? image.cropping(to: bounds) ?? image
     }
 
     private static func encodingProperties(
@@ -234,7 +262,12 @@ enum ImageCodec {
     ) -> [CFString: Any] {
         var properties: [CFString: Any] = [:]
         if format == .jpeg {
-            properties[kCGImageDestinationLossyCompressionQuality] = quality
+            // ImageIO halves the color resolution at every quality up to 99%, which
+            // smears colored text. From 95% on that is what limits the result: files
+            // grow without looking better. Give those settings full color instead.
+            // Rounded like the percentage in the UI, whose slider has no fixed steps.
+            let keepsFullColor = (quality * 100).rounded() >= 95
+            properties[kCGImageDestinationLossyCompressionQuality] = keepsFullColor ? 1 : quality
         }
         if let dpi, dpi.isFinite, dpi > 0 {
             properties[kCGImagePropertyDPIWidth] = dpi

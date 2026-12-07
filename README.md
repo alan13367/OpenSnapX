@@ -62,11 +62,13 @@ To build and launch immediately (quits any running OpenSnapX first):
 
 ### Install / replace an existing copy
 
+Install the optimized Release build. The default Debug build is for development and is slower.
+
 ```sh
-./script/build.sh
+./script/build.sh --release
 pkill -x OpenSnapX || true
 rm -rf /Applications/OpenSnapX.app
-cp -R .build/DerivedData/Build/Products/Debug/OpenSnapX.app /Applications/
+cp -R .build/DerivedData/Build/Products/Release/OpenSnapX.app /Applications/
 open /Applications/OpenSnapX.app
 ```
 

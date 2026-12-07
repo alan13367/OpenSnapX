@@ -6,6 +6,28 @@ import XCTest
 @testable import OpenSnapX
 
 final class ImageRendererTests: XCTestCase {
+    /// Saturated one-pixel detail is what reduced color resolution destroys.
+    func testHighJPEGQualityKeepsFullColorResolution() throws {
+        let context = try XCTUnwrap(CGContext(
+            data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        for x in 0..<64 {
+            context.setFillColor(x % 2 == 0 ? CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1) : CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: x, y: 0, width: 1, height: 64))
+        }
+        let image = try XCTUnwrap(context.makeImage())
+        // 94.6% is shown as 95% next to the slider.
+        for quality in [ExportOptions.defaultJPEGQuality, 0.946, 1] {
+            let decoded = NSBitmapImageRep(cgImage: try ImageCodec.image(from: ImageCodec.data(from: image, format: .jpeg, quality: quality)))
+            let red = try XCTUnwrap(decoded.colorAt(x: 30, y: 30)), blue = try XCTUnwrap(decoded.colorAt(x: 31, y: 30))
+            XCTAssertGreaterThan(red.redComponent, 0.9)
+            XCTAssertLessThan(red.blueComponent, 0.1)
+            XCTAssertGreaterThan(blue.blueComponent, 0.9)
+            XCTAssertLessThan(blue.redComponent, 0.1)
+        }
+    }
+
     func testAnnotatedRenderPreservesWideColorProfile() throws {
         let source = try solidImage(
             width: 80,

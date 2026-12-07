@@ -31,7 +31,7 @@ final class SettingsStore {
             Key.freezeScreenWhileSelecting: true,
             Key.launchAtLogin: false,
             Key.exportFormat: ExportFormat.png.rawValue,
-            Key.jpegQuality: 0.9,
+            Key.jpegQuality: ExportOptions.defaultJPEGQuality,
             Key.mcpEnabled: false,
             Key.smartRedactAppleIntelligenceEnabled: true
         ]

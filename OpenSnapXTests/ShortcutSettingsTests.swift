@@ -65,7 +65,7 @@ final class ShortcutSettingsTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let settings = SettingsStore(defaults: defaults)
-        XCTAssertEqual(settings.exportOptions, ExportOptions(format: .png, jpegQuality: 0.9))
+        XCTAssertEqual(settings.exportOptions, ExportOptions(format: .png, jpegQuality: 0.95))
 
         settings.exportFormat = .jpeg
         settings.jpegQuality = 0.72

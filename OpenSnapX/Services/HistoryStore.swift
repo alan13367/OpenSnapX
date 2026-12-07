@@ -23,6 +23,9 @@ protocol HistoryStore: Sendable {
     func recent(limit: Int) async -> [CaptureSession]
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload)
     func save(_ session: CaptureSession) async throws
+    /// - Parameter source: the capture's unedited pixels, when the caller already
+    ///   has them in memory. Spares decoding `source.png` to redraw the thumbnail.
+    func save(_ session: CaptureSession, source: ImagePayload?) async throws
     func delete(id: UUID) async throws
     func deleteAll() async throws
     func cleanup(retentionDays: Int) async
@@ -33,6 +36,10 @@ protocol HistoryStore: Sendable {
 }
 
 extension HistoryStore {
+    func save(_ session: CaptureSession, source: ImagePayload?) async throws {
+        try await save(session)
+    }
+
     func summaries() async -> [HistorySummary] {
         await list().map { HistorySummary(manifest: $0.manifest) }
     }
@@ -188,11 +195,16 @@ actor LocalHistoryStore: HistoryStore {
     func load(id: UUID) async throws -> (CaptureSession, ImagePayload) {
         let url = packageURL(for: id)
         let session = try readSession(at: url)
+        // Decoded here rather than by whichever view draws it first on the main thread.
         let image = try ImageCodec.image(at: url.appendingPathComponent("source.png"))
-        return (session, ImagePayload(image: image))
+        return (session, ImagePayload(image: ImageCodec.detachedCopy(of: image) ?? image))
     }
 
     func save(_ session: CaptureSession) async throws {
+        try await save(session, source: nil)
+    }
+
+    func save(_ session: CaptureSession, source: ImagePayload?) async throws {
         try Task.checkCancellation()
         let url = packageURL(for: session.id)
         let previous = try readSession(at: url)
@@ -210,7 +222,7 @@ actor LocalHistoryStore: HistoryStore {
         let needsThumbnail = visualChange || !fileManager.fileExists(atPath: thumbnailURL.path)
         let rendered: ImagePayload?
         if needsThumbnail {
-            let source = ImagePayload(image: try ImageCodec.image(at: url.appendingPathComponent("source.png")))
+            let source = try source ?? ImagePayload(image: ImageCodec.image(at: url.appendingPathComponent("source.png")))
             let renderer = self.renderer
             let snapshot = updated
             rendered = try await CancellableWorker.run(priority: .utility) {
