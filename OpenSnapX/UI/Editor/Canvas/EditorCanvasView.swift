@@ -135,9 +135,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         self.ocrResults = ocrResults
         super.init(frame: CGRect(origin: .zero, size: canvasSize))
         wantsLayer = true
-        // Annotations are drawn with Core Graphics paths that are safe to render
-        // off-main; the view itself stays @MainActor, this only permits concurrent drawRect.
-        canDrawConcurrently = true
+        renderer.onPreviewReady = { [weak self] in self?.needsDisplay = true }
         setAccessibilityRole(.image)
         setAccessibilityLabel("Screenshot annotation canvas")
         setAccessibilityHelp("Draw with the selected tool. Press V for Select, A for Arrow, R for Rectangle, T for Text.")
@@ -204,7 +202,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate, EditorTextFormattingTa
         } else {
             showsCropGuides = draft?.kind == .crop
         }
-        renderer.draw(in: bounds, state: EditorCanvasRenderState(
+        renderer.draw(in: bounds, visibleRect: visibleRect, state: EditorCanvasRenderState(
             annotations: annotations,
             draft: draft,
             selectedIDs: selectedIDs,

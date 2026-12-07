@@ -15,13 +15,18 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
     func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload {
-        let sourceImage = try ImageCodec.resized(source.image, to: session.manifest.outputPixelSize)
+        try Task.checkCancellation()
+        try ImageRenderGeometry.validate(session.manifest.outputPixelSize)
         let cropAnnotation = session.annotations.last(where: { $0.kind == .crop })
-        let sourceBounds = CGRect(x: 0, y: 0, width: sourceImage.width, height: sourceImage.height)
+        let sourceBounds = CGRect(origin: .zero, size: session.manifest.outputPixelSize)
         let crop = cropAnnotation?.frame.cgRect.intersection(sourceBounds).integral ?? sourceBounds
         guard crop.width > 0, crop.height > 0 else {
             throw OpenSnapXError.captureFailed("The crop is empty.")
         }
+        if session.manifest.backdrop.isEnabled {
+            _ = try ImageRenderGeometry.backdropSize(content: crop.size, configuration: session.manifest.backdrop)
+        }
+        let sourceImage = try ImageCodec.resized(source.image, to: session.manifest.outputPixelSize)
         let cropped: CGImage
         if crop == sourceBounds {
             cropped = sourceImage
@@ -92,6 +97,7 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         context.draw(source, in: bounds)
 
         for annotation in annotations where AnnotationEffects.supports(annotation.kind) {
+            try Task.checkCancellation()
             applyEffect(
                 annotation,
                 cropOrigin: cropOrigin,
@@ -103,6 +109,7 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         }
 
         for annotation in annotations where !AnnotationEffects.supports(annotation.kind) {
+            try Task.checkCancellation()
             drawVector(annotation, cropOrigin: cropOrigin, canvasHeight: bounds.height, in: context)
         }
         guard let result = context.makeImage() else { throw OpenSnapXError.captureFailed("Could not finish annotation rendering.") }
@@ -332,19 +339,9 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
     private static let strikeMarkerKey = NSAttributedString.Key("OpenSnapXRichTextStrikethrough")
 
     private func drawBackdrop(around image: CGImage, configuration: BackdropConfiguration) throws -> CGImage {
-        let padding = max(0, configuration.padding)
-        let naturalSize = CGSize(width: Double(image.width) + padding * 2, height: Double(image.height) + padding * 2)
-        var outputSize = naturalSize
-        switch configuration.aspect {
-        case .automatic: break
-        case .square:
-            let side = max(naturalSize.width, naturalSize.height)
-            outputSize = CGSize(width: side, height: side)
-        case .fourByThree:
-            outputSize = fittedCanvas(content: naturalSize, aspect: 4.0 / 3.0)
-        case .sixteenByNine:
-            outputSize = fittedCanvas(content: naturalSize, aspect: 16.0 / 9.0)
-        }
+        let outputSize = try ImageRenderGeometry.backdropSize(
+            content: CGSize(width: image.width, height: image.height), configuration: configuration
+        )
         let colorSpace = ImageCodec.bitmapColorSpace(for: image)
         guard let context = CGContext(
                 data: nil,
@@ -387,10 +384,4 @@ final class CoreGraphicsImageRenderer: ImageRenderer, @unchecked Sendable {
         return result
     }
 
-    private func fittedCanvas(content: CGSize, aspect: Double) -> CGSize {
-        if content.width / content.height > aspect {
-            return CGSize(width: content.width, height: content.width / aspect)
-        }
-        return CGSize(width: content.height * aspect, height: content.height)
-    }
 }

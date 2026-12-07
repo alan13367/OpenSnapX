@@ -19,5 +19,15 @@ final class OCRServiceTests: XCTestCase {
         let upperLeft = OCRResult(text: "A", confidence: 1, normalizedBounds: CanvasRect(CGRect(x: 0.1, y: 0.105, width: 0.1, height: 0.1)))
         XCTAssertEqual(VisionOCRService.readingOrder([lower, upperRight, upperLeft]).map(\.text), ["A", "B", "C"])
     }
+    func testReadingOrderIsIndependentOfInputPermutationForOverlappingRows() {
+        let positions: [(String, CGFloat, CGFloat)] = [("A", 0.9, 0.10), ("B", 0.5, 0.11), ("C", 0.1, 0.12)]
+        let results = positions.map { text, x, y in
+            OCRResult(text: text, confidence: 1, normalizedBounds: CanvasRect(CGRect(x: x, y: y, width: 0.1, height: 0.01)))
+        }
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            XCTAssertEqual(VisionOCRService.readingOrder(order.map { results[$0] }).map(\.text), ["B", "A", "C"])
+        }
+    }
+
 }
 

@@ -13,7 +13,7 @@ struct MCPToolService: MCPToolHandling {
     let windowService: any WindowCaptureService
     let ocrService: any OCRService
     let permissionChecker: @Sendable () -> Bool
-    private let captureLimiter: MCPToolRequestLimiter
+    private let captureLimiter: AsyncWorkLimiter
 
     init(
         windowService: any WindowCaptureService,
@@ -24,7 +24,7 @@ struct MCPToolService: MCPToolHandling {
         self.windowService = windowService
         self.ocrService = ocrService
         self.permissionChecker = permissionChecker
-        captureLimiter = MCPToolRequestLimiter(limit: maximumConcurrentCaptures)
+        captureLimiter = AsyncWorkLimiter(limit: maximumConcurrentCaptures)
     }
 
     var toolDefinitions: [MCPToolDefinition] {
@@ -276,6 +276,8 @@ struct MCPToolService: MCPToolHandling {
                 ]),
                 textContent: summary
             )
+        } catch is CancellationError {
+            return .failure(code: "request_cancelled", message: "The capture request was cancelled.")
         } catch OpenSnapXError.permissionDenied {
             return permissionFailure()
         } catch {
@@ -366,13 +368,17 @@ struct MCPToolService: MCPToolHandling {
         }
         guard permissionChecker() else { return permissionFailure() }
 
-        return await captureLimiter.run { [self] in
-            await performCaptureWindow(
-                target: target,
-                includeScreenshot: includeScreenshot,
-                includeOCRBlocks: includeOCRBlocks,
-                region: region
-            )
+        do {
+            return try await captureLimiter.run { [self] in
+                await performCaptureWindow(
+                    target: target,
+                    includeScreenshot: includeScreenshot,
+                    includeOCRBlocks: includeOCRBlocks,
+                    region: region
+                )
+            }
+        } catch {
+            return .failure(code: "request_cancelled", message: "The capture request was cancelled.")
         }
     }
 
@@ -391,7 +397,9 @@ struct MCPToolService: MCPToolHandling {
                 let catalog: WindowCatalog
                 do {
                     catalog = try await windowService.windowCatalog(includeOffscreenWindows: true)
-                } catch OpenSnapXError.permissionDenied {
+                } catch is CancellationError {
+            return .failure(code: "request_cancelled", message: "The capture request was cancelled.")
+        } catch OpenSnapXError.permissionDenied {
                     return permissionFailure()
                 } catch {
                     return .failure(code: "window_discovery_failed", message: error.localizedDescription)
@@ -426,6 +434,7 @@ struct MCPToolService: MCPToolHandling {
                 }
             }
 
+            try Task.checkCancellation()
             let capture = try await windowService.captureWindow(id: windowID)
             let preparedImage: PreparedCaptureImage
             if let region {
@@ -440,15 +449,16 @@ struct MCPToolService: MCPToolHandling {
                 preparedImage = PreparedCaptureImage(image: capture.result.image, region: nil)
             }
 
+            try Task.checkCancellation()
             let ocr = try await ocrService.recognize(ImagePayload(image: preparedImage.image))
             let text = ocr.map(\.text).joined(separator: "\n")
             let screenshotData: Data?
             if includeScreenshot {
                 let image = preparedImage.image
                 let dpi = ImageCodec.dpi(forDisplayScale: capture.result.displayScale)
-                screenshotData = try await Task.detached(priority: .utility) {
+                screenshotData = try await CancellableWorker.run(priority: .utility) {
                     try ImageCodec.data(from: image, format: .png, dpi: dpi)
-                }.value
+                }
                 if let screenshotData, screenshotData.count > Self.maximumScreenshotBytes {
                     return .failure(
                         code: "screenshot_too_large",
@@ -493,6 +503,8 @@ struct MCPToolService: MCPToolHandling {
                 imageData: screenshotData,
                 textContent: text
             )
+        } catch is CancellationError {
+            return .failure(code: "request_cancelled", message: "The capture request was cancelled.")
         } catch OpenSnapXError.permissionDenied {
             return permissionFailure()
         } catch let OpenSnapXError.windowUnavailable(message) {
@@ -720,56 +732,4 @@ private struct NormalizedRegion: Sendable {
 private struct PreparedCaptureImage: @unchecked Sendable {
     let image: CGImage
     let region: NormalizedRegion?
-}
-
-private actor MCPToolRequestLimiter {
-    private let limit: Int
-    private var activeRequests = 0
-    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
-
-    init(limit: Int) {
-        self.limit = max(1, limit)
-    }
-
-    func run<Result: Sendable>(
-        _ operation: @Sendable () async -> Result
-    ) async -> Result {
-        let holdsSlot = await acquire()
-        defer { if holdsSlot { release() } }
-        return await operation()
-    }
-
-    /// Returns true when the caller holds a limiter slot and must release it.
-    /// A task cancelled while queued returns false (no slot) so accounting stays exact.
-    private func acquire() async -> Bool {
-        if activeRequests < limit {
-            activeRequests += 1
-            return true
-        }
-        let id = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                waiters[id] = continuation
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
-        }
-    }
-
-    private func cancelWaiter(id: UUID) {
-        // Resume with `false`: queued task wakes without claiming a slot.
-        if let waiter = waiters.removeValue(forKey: id) {
-            waiter.resume(returning: false)
-        }
-    }
-
-    private func release() {
-        // Hand the freed slot directly to the next waiter to avoid races.
-        if let next = waiters.keys.first, let waiter = waiters.removeValue(forKey: next) {
-            waiter.resume(returning: true)
-            // activeRequests stays the same: slot transfers to the resumed task.
-        } else {
-            activeRequests = max(0, activeRequests - 1)
-        }
-    }
 }

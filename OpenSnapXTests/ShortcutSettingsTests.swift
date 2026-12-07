@@ -237,15 +237,156 @@ final class ShortcutSettingsTests: XCTestCase {
             (view as? NSSlider)?.accessibilityLabel() == "JPEG quality"
         } as? NSSlider)
 
-        XCTAssertFalse(quality.isEnabled)
+        let qualityTitle = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSTextField)?.stringValue == "JPEG quality"
+        })
+
+        XCTAssertTrue(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(qualityTitle.isHiddenOrHasHiddenAncestor)
         format.selectItem(withTitle: "JPEG")
         XCTAssertTrue(format.sendAction(format.action, to: format.target))
         quality.doubleValue = 64
         XCTAssertTrue(quality.sendAction(quality.action, to: quality.target))
 
-        XCTAssertTrue(quality.isEnabled)
+        XCTAssertFalse(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(qualityTitle.isHiddenOrHasHiddenAncestor)
         XCTAssertEqual(settings.exportFormat, .jpeg)
         XCTAssertEqual(settings.jpegQuality, 0.64)
+
+        format.selectItem(withTitle: "PNG")
+        XCTAssertTrue(format.sendAction(format.action, to: format.target))
+        XCTAssertTrue(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(qualityTitle.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(settings.exportFormat, .png)
+        XCTAssertEqual(settings.jpegQuality, 0.64)
+    }
+
+    func testSettingsDetailTextStaysVisibleWhenTheWindowWidens() throws {
+        let suiteName = "OpenSnapXTests.settingsDetailWidth.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            return XCTFail("Could not create isolated defaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = SettingsWindowController(
+            settings: SettingsStore(defaults: defaults),
+            registerShortcuts: { [] },
+            showOnboarding: {},
+            setMCPEnabled: { _ in },
+            installAgentSkill: {},
+            copyMCPConfiguration: {}
+        )
+        let window = try XCTUnwrap(controller.window)
+        let details = [
+            "Off stops saving new captures but keeps existing History",
+            "Captures stay in the app container until cleared or expired",
+            "PNG is lossless; JPEG produces smaller files",
+            "After capturing a window, including one selected with Space",
+            "Pick any on-screen color and copy its hex value"
+        ]
+
+        layout(window, width: 760)
+        var widthsAtDefault: [CGFloat] = []
+        for text in details {
+            let field = try detailField(text, in: window)
+            XCTAssertTrue(renderedTextFits(field), text)
+            widthsAtDefault.append(field.bounds.width)
+        }
+
+        layout(window, width: 980)
+        for (text, previousWidth) in zip(details, widthsAtDefault) {
+            let field = try detailField(text, in: window)
+            XCTAssertTrue(renderedTextFits(field), text)
+            XCTAssertGreaterThan(field.bounds.width, previousWidth + 40, text)
+        }
+
+        layout(window, width: window.minSize.width)
+        for text in details {
+            let field = try detailField(text, in: window)
+            XCTAssertTrue(renderedTextFits(field), text)
+        }
+    }
+
+    func testSaveAccessoryHidesJPEGQualityUntilJPEGIsSelected() throws {
+        let accessory = ExportAccessoryViewController(options: ExportOptions(format: .png, jpegQuality: 0.8)) { _ in }
+        accessory.loadViewIfNeeded()
+        let contentView = accessory.view
+        let format = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSPopUpButton)?.accessibilityLabel() == "Save format"
+        } as? NSPopUpButton)
+        let quality = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSSlider)?.accessibilityLabel() == "JPEG quality"
+        } as? NSSlider)
+        let qualityCaption = try XCTUnwrap(findView(in: contentView) { view in
+            (view as? NSTextField)?.stringValue == "JPEG quality:"
+        })
+
+        XCTAssertEqual(format.titleOfSelectedItem, "PNG")
+        XCTAssertTrue(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(qualityCaption.isHiddenOrHasHiddenAncestor)
+        let pngHeight = contentView.frame.height
+
+        format.selectItem(withTitle: "JPEG")
+        XCTAssertTrue(format.sendAction(format.action, to: format.target))
+        XCTAssertFalse(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(qualityCaption.isHiddenOrHasHiddenAncestor)
+        XCTAssertGreaterThan(contentView.frame.height, pngHeight)
+        XCTAssertEqual(accessory.options.format, .jpeg)
+
+        format.selectItem(withTitle: "PNG")
+        XCTAssertTrue(format.sendAction(format.action, to: format.target))
+        XCTAssertTrue(quality.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(qualityCaption.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(contentView.frame.height, pngHeight, accuracy: 0.5)
+        XCTAssertEqual(accessory.options.format, .png)
+        XCTAssertEqual(accessory.options.jpegQuality, 0.8)
+    }
+
+    func testVisibleSettingsPanesStayReachableAtMinimumWindowSize() throws {
+        let suiteName = "OpenSnapXTests.minimumSettings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let controller = SettingsWindowController(settings: SettingsStore(defaults: defaults), registerShortcuts: { [] },
+                                                  showOnboarding: {}, setMCPEnabled: { _ in }, installAgentSkill: {}, copyMCPConfiguration: {})
+        let window = try XCTUnwrap(controller.window)
+        window.setFrame(NSRect(origin: .zero, size: window.minSize), display: false)
+        for item in try XCTUnwrap(window.toolbar).items {
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+            window.layoutIfNeeded()
+            let scroll = try XCTUnwrap(window.contentView?.subviews.compactMap { $0 as? NSScrollView }.first { !$0.isHidden })
+            let document = try XCTUnwrap(scroll.documentView)
+            let text = item.label == "Actions" ? "Copy OCR immediately or review and correct it first" : "Pick any on-screen color and copy its hex value"
+            let field = try detailField(text, in: window)
+            XCTAssertFalse(field.isHiddenOrHasHiddenAncestor)
+            XCTAssertTrue(renderedTextFits(field))
+            let frame = field.convert(field.bounds, to: document)
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, frame.maxY - scroll.contentView.bounds.height)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertTrue(scroll.contentView.documentVisibleRect.contains(frame), "Last controls must remain reachable")
+        }
+    }
+
+    func testTextFitCheckRejectsTruncatedLabels() {
+        let field = NSTextField(labelWithString: "Captures stay in the app container until cleared or expired")
+        field.font = .systemFont(ofSize: 11)
+        field.lineBreakMode = .byTruncatingTail
+        field.frame = NSRect(x: 0, y: 0, width: 305, height: 14)
+        XCTAssertFalse(renderedTextFits(field))
+        field.setFrameSize(field.cell!.cellSize)
+        XCTAssertTrue(renderedTextFits(field))
+    }
+
+    func testJPEGAccessoryQualityChangesPreserveHostWidthAndHeight() throws {
+        var changes: [ExportOptions] = []
+        let accessory = ExportAccessoryViewController(options: ExportOptions(format: .jpeg)) { changes.append($0) }
+        accessory.loadViewIfNeeded()
+        accessory.view.setFrameSize(NSSize(width: 440, height: accessory.view.frame.height))
+        let size = accessory.view.frame.size
+        let quality = try XCTUnwrap(findView(in: accessory.view) { $0 is NSSlider } as? NSSlider)
+        quality.doubleValue = 65
+        XCTAssertTrue(quality.sendAction(quality.action, to: quality.target))
+        XCTAssertEqual(accessory.view.frame.size, size)
+        XCTAssertEqual(changes, [ExportOptions(format: .jpeg, jpegQuality: 0.65)])
     }
 
     func testDisablingHistoryReplacesHistoryOnlyActions() throws {
@@ -379,6 +520,29 @@ final class ShortcutSettingsTests: XCTestCase {
             OptionBits(kEventHotKeyExclusive)
         )
     }
+}
+
+@MainActor
+private func layout(_ window: NSWindow, width: CGFloat) {
+    window.setFrame(NSRect(x: 0, y: 0, width: width, height: 900), display: false)
+    window.layoutIfNeeded()
+}
+
+@MainActor
+private func detailField(_ text: String, in window: NSWindow) throws -> NSTextField {
+    let contentView = try XCTUnwrap(window.contentView)
+    return try XCTUnwrap(findView(in: contentView) { view in
+        (view as? NSTextField)?.stringValue == text
+    } as? NSTextField)
+}
+
+@MainActor
+private func renderedTextFits(_ field: NSTextField) -> Bool {
+    guard field.bounds.width > 1, field.bounds.height > 1, let cell = field.cell else { return false }
+    let required = cell.wraps
+        ? cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: field.bounds.width, height: .greatestFiniteMagnitude))
+        : cell.cellSize
+    return ceil(required.width) <= ceil(field.bounds.width) && ceil(required.height) <= field.bounds.height + 1
 }
 
 @MainActor

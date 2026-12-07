@@ -20,12 +20,12 @@ final class ExportService {
         let requestID = copyRequestID
         let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
         let payload = ImagePayload(image: image)
-        let encoded = try? await Task.detached(priority: .userInitiated) {
-            (
-                png: try ImageCodec.data(from: payload.image, format: .png, dpi: dpi),
-                tiff: try ImageCodec.tiffData(from: payload.image, dpi: dpi)
-            )
-        }.value
+        let encoded = try? await CancellableWorker.run {
+            let png = try ImageCodec.data(from: payload.image, format: .png, dpi: dpi)
+            try Task.checkCancellation()
+            let tiff = try ImageCodec.tiffData(from: payload.image, dpi: dpi)
+            return (png: png, tiff: tiff)
+        }
         guard requestID == copyRequestID, !Task.isCancelled else { return }
 
         let pasteboard = NSPasteboard.general
@@ -46,6 +46,7 @@ final class ExportService {
     }
 
     func copyText(_ text: String) {
+        copyRequestID &+= 1
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
@@ -57,6 +58,17 @@ final class ExportService {
         options: ExportOptions = ExportOptions(),
         displayScale: Double = 1
     ) async throws -> URL? {
+        let payload = ImagePayload(image: image)
+        return try await save(suggestedName: suggestedName, options: options, displayScale: displayScale) { _ in payload }
+    }
+
+    func save(
+        suggestedName: String? = nil,
+        options: ExportOptions = ExportOptions(),
+        displayScale: Double = 1,
+        render: @escaping @Sendable (ExportOptions) async throws -> ImagePayload
+    ) async throws -> URL? {
+        try Task.checkCancellation()
         let options = options.normalized
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
@@ -77,19 +89,27 @@ final class ExportService {
         accessory.loadViewIfNeeded()
         panel.accessoryView = accessory.view
 
-        guard await panel.begin() == .OK, let url = panel.url else { return nil }
+        let response = await withTaskCancellationHandler {
+            await panel.begin()
+        } onCancel: {
+            Task { @MainActor in panel.cancel(nil) }
+        }
+        try Task.checkCancellation()
+        guard response == .OK, let url = panel.url else { return nil }
         let selectedOptions = accessory.options.normalized
         let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
-        let payload = ImagePayload(image: image)
-        try await Task.detached(priority: .userInitiated) {
+        let payload = try await render(selectedOptions)
+        try Task.checkCancellation()
+        try await CancellableWorker.run {
             let data = try ImageCodec.data(
                 from: payload.image,
                 format: selectedOptions.format,
                 quality: selectedOptions.jpegQuality,
                 dpi: dpi
             )
+            try Task.checkCancellation()
             try data.write(to: url, options: .atomic)
-        }.value
+        }
         return url
     }
 
@@ -110,15 +130,15 @@ final class ExportService {
         ))
         let dpi = ImageCodec.dpi(forDisplayScale: displayScale)
         let payload = ImagePayload(image: image)
-        try await Task.detached(priority: .userInitiated) {
-            let data = try ImageCodec.data(
-                from: payload.image,
-                format: options.format,
-                quality: options.jpegQuality,
-                dpi: dpi
-            )
-            try data.write(to: url, options: .atomic)
-        }.value
+        do {
+            try await CancellableWorker.run {
+                try ImageCodec.write(payload.image, to: url, format: options.format, quality: options.jpegQuality, dpi: dpi)
+            }
+            try Task.checkCancellation()
+        } catch {
+            try? fileManager.removeItem(at: directory)
+            throw error
+        }
         NSSharingServicePicker(items: [url]).show(relativeTo: rect, of: view, preferredEdge: .minY)
 
         Task {
@@ -155,14 +175,16 @@ final class ExportService {
 }
 
 @MainActor
-private final class ExportAccessoryViewController: NSViewController {
+final class ExportAccessoryViewController: NSViewController {
     private let format = NSPopUpButton()
     private let quality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
     private let qualityLabel = NSTextField(labelWithString: "90%")
+    private var controlsStack: NSStackView!
+    private var qualityRow: NSStackView!
     private let onChange: (ExportOptions) -> Void
 
     private(set) var options: ExportOptions {
-        didSet { updateControls() }
+        didSet { updateControls(updatingLayout: oldValue.format != options.format) }
     }
 
     init(options: ExportOptions, onChange: @escaping (ExportOptions) -> Void) {
@@ -202,23 +224,24 @@ private final class ExportAccessoryViewController: NSViewController {
         formatRow.orientation = .horizontal
         formatRow.alignment = .centerY
         formatRow.spacing = 8
-        let qualityRow = NSStackView(views: [qualityCaption, qualityControls])
+        qualityRow = NSStackView(views: [qualityCaption, qualityControls])
         qualityRow.orientation = .horizontal
         qualityRow.alignment = .centerY
         qualityRow.spacing = 8
-        let stack = NSStackView(views: [formatRow, qualityRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        controlsStack = NSStackView(views: [formatRow, qualityRow])
+        controlsStack.orientation = .vertical
+        controlsStack.alignment = .leading
+        controlsStack.spacing = 8
+        controlsStack.setContentHuggingPriority(.required, for: .vertical)
+        controlsStack.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView(frame: CGRect(x: 0, y: 0, width: 330, height: 70))
-        container.addSubview(stack)
+        container.addSubview(controlsStack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8)
+            controlsStack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 12),
+            controlsStack.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -12),
+            controlsStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            controlsStack.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -8)
         ])
         view = container
         updateControls()
@@ -234,12 +257,28 @@ private final class ExportAccessoryViewController: NSViewController {
         onChange(options)
     }
 
-    private func updateControls() {
+    private func updateControls(updatingLayout: Bool = true) {
         guard isViewLoaded else { return }
+
         format.selectItem(at: ExportFormat.allCases.firstIndex(of: options.format) ?? 0)
         quality.doubleValue = options.jpegQuality * 100
         qualityLabel.stringValue = "\(Int((options.jpegQuality * 100).rounded()))%"
-        quality.isEnabled = options.format == .jpeg
-        qualityLabel.textColor = quality.isEnabled ? .labelColor : .disabledControlTextColor
+        guard updatingLayout else { return }
+        let showsQuality = options.format == .jpeg
+        qualityRow.isHidden = !showsQuality
+
+        let height = accessoryHeight(showingQuality: showsQuality)
+        guard abs(view.frame.height - height) > 0.5 else { return }
+        // NSSavePanel observes accessory frame changes, including remote accessory hosts.
+        view.setFrameSize(NSSize(width: view.frame.width, height: height))
+    }
+
+    private func accessoryHeight(showingQuality: Bool) -> CGFloat {
+        view.layoutSubtreeIfNeeded()
+        let fitted = ceil(controlsStack.fittingSize.height)
+        if fitted > 1 {
+            return fitted + 16
+        }
+        return showingQuality ? 70 : 36
     }
 }

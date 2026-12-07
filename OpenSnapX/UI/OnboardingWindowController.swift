@@ -221,7 +221,7 @@ final class OnboardingWindowController: NSWindowController {
         mcpEnabled.target = self
         mcpEnabled.action = #selector(mcpEnabledChanged)
         mcpEnabled.font = .systemFont(ofSize: 13)
-        mcpEnabled.toolTip = "Allow local MCP clients running as your macOS user to request window capture and OCR"
+        mcpEnabled.toolTip = "Allow local MCP clients running as your macOS user to request window capture and OCR. Responses are buffered within limits; stalled readers are disconnected after 30 seconds."
         mcpEnabled.setAccessibilityHelp(mcpEnabled.toolTip)
         installSkillButton.target = self
         installSkillButton.action = #selector(installSkill)

@@ -259,6 +259,8 @@ struct CaptureManifest: Codable, Identifiable, Sendable {
     var id: UUID
     var createdAt: Date
     var modifiedAt: Date
+    /// Optional for older packages; distinguishes multiple commits within one second.
+    var revision: UUID? = UUID()
     var captureMode: CaptureMode
     var pixelWidth: Int
     var pixelHeight: Int

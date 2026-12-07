@@ -19,6 +19,22 @@ struct ScrollingCaptureBudget: Sendable {
         self.maximumWorkingBytes = max(1, maximumWorkingBytes)
     }
 
+    /// Reserve room for acquisition and the two grayscale samples plus matcher scratch.
+    /// Framework-private allocations are not included, so this is a conservative estimate.
+    func canAcquireFrame(width: Int, height: Int, bytesPerRow: Int) -> Bool {
+        guard width > 0, height > 0, bytesPerRow > 0 else { return false }
+        let (frame, a) = bytesPerRow.multipliedReportingOverflow(by: height)
+        let (samples, b) = min(width, 256).multipliedReportingOverflow(by: height)
+        let (scratch, c) = samples.multipliedReportingOverflow(by: 12)
+        let (acquisition, d) = frame.multipliedReportingOverflow(by: 2)
+        let (outputPixels, e) = outputWidth.multipliedReportingOverflow(by: outputHeight)
+        let (output, f) = outputPixels.multipliedReportingOverflow(by: 4)
+        let (base, g) = retainedImageBytes.addingReportingOverflow(output)
+        let (withAcquisition, h) = base.addingReportingOverflow(acquisition)
+        let (total, i) = withAcquisition.addingReportingOverflow(scratch)
+        return ![a, b, c, d, e, f, g, h, i].contains(true) && total <= maximumWorkingBytes
+    }
+
     mutating func reserveFrame(
         width: Int,
         height: Int,
@@ -57,6 +73,13 @@ struct ScrollingCaptureBudget: Sendable {
 protocol ScrollingCaptureEngine: Sendable {
     func stitch(_ frames: [ImagePayload]) throws -> ImagePayload
     func match(previous: ImagePayload, next: ImagePayload) throws -> ScrollStitchMatch
+    func stitch(_ frames: [ImagePayload], matches: [ScrollStitchMatch]) throws -> ImagePayload
+}
+
+extension ScrollingCaptureEngine {
+    func stitch(_ frames: [ImagePayload], matches: [ScrollStitchMatch]) throws -> ImagePayload {
+        try stitch(frames)
+    }
 }
 
 struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
@@ -71,10 +94,22 @@ struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
         for pair in zip(frames, frames.dropFirst()) {
             matches.append(try match(previous: pair.0, next: pair.1))
         }
+        return try stitch(frames, matches: matches)
+    }
+
+    func stitch(_ frames: [ImagePayload], matches: [ScrollStitchMatch]) throws -> ImagePayload {
+        guard let first = frames.first, matches.count == frames.count - 1 else { throw OpenSnapXError.noScrollOverlap }
+        if frames.count == 1 { return first }
+        for (index, match) in matches.enumerated() {
+            guard match.score.isFinite, match.overlapRows >= 0,
+                  match.overlapRows < min(frames[index].image.height, frames[index + 1].image.height) else { throw OpenSnapXError.noScrollOverlap }
+        }
         let width = frames.map { $0.image.width }.min() ?? first.image.width
         let totalHeight = first.image.height + zip(frames.dropFirst(), matches).reduce(0) { partial, item in
             partial + item.0.image.height - item.1.overlapRows
         }
+        try Task.checkCancellation()
+        try ImageRenderGeometry.validate(CGSize(width: width, height: totalHeight))
         guard let context = CGContext(
                 data: nil,
                 width: width,
@@ -87,6 +122,7 @@ struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
 
         var top = totalHeight
         for (index, frame) in frames.enumerated() {
+            try Task.checkCancellation()
             let overlap = index == 0 ? 0 : matches[index - 1].overlapRows
             let sourceHeight = frame.image.height - overlap
             guard sourceHeight > 0,
@@ -104,6 +140,7 @@ struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
     }
 
     func match(previous: ImagePayload, next: ImagePayload) throws -> ScrollStitchMatch {
+        try Task.checkCancellation()
         let width = min(previous.image.width, next.image.width)
         let height = min(previous.image.height, next.image.height)
         guard width > 16, height > 40 else { throw OpenSnapXError.noScrollOverlap }
@@ -148,6 +185,7 @@ struct AccelerateScrollingCaptureEngine: ScrollingCaptureEngine {
                 }
             }
         }
+        try Task.checkCancellation()
         guard let best, best.score <= maximumMeanSquaredError else { throw OpenSnapXError.noScrollOverlap }
         return best
     }

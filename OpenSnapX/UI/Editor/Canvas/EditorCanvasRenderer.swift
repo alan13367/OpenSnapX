@@ -1,5 +1,4 @@
 import AppKit
-import CoreImage
 
 /// Everything the canvas preview needs for one frame.
 struct EditorCanvasRenderState {
@@ -21,9 +20,10 @@ struct EditorCanvasRenderState {
 @MainActor
 final class EditorCanvasRenderer {
     private let image: CGImage
-    private let effectStrength: AnnotationEffects.Strength
-    private let effectContext = CIContext(options: [.cacheIntermediates: false])
-    private let effectPreviewCache = NSCache<NSString, CGImage>()
+    private let effectPreviews: AnnotationEffectPreviewStore
+    var onPreviewReady: (() -> Void)? {
+        didSet { effectPreviews.onChange = onPreviewReady }
+    }
 
     /// - Parameter displayScale: the capture's `manifest.displayScale`. `image`
     ///   is the untouched capture, so blur/pixelate strength is the points-based
@@ -32,22 +32,20 @@ final class EditorCanvasRenderer {
     ///   canvas applies visually when it stretches `image` to the output size.
     init(image: CGImage, displayScale: Double = 1) {
         self.image = image
-        effectStrength = AnnotationEffects.strength(displayScale: displayScale)
-        // Only blur + pixelate previews are cached (2 entries max). Without a
-        // limit, stale full-res previews survive editor resizes.
-        effectPreviewCache.countLimit = 2
-        effectPreviewCache.totalCostLimit = 64 * 1024 * 1024
+        effectPreviews = AnnotationEffectPreviewStore(image: image, displayScale: displayScale)
     }
 
     /// Draws into the current graphics context, which must be flipped
     /// (top-left origin) with one unit per canvas pixel.
-    func draw(in bounds: CGRect, state: EditorCanvasRenderState) {
+    func draw(in bounds: CGRect, visibleRect: CGRect, state: EditorCanvasRenderState) {
         drawCanvasImage(image, in: bounds)
         let visibleAnnotations = state.annotations + (state.draft.map { [$0] } ?? [])
         // Effects sample the untouched capture, so they always sit underneath
         // vector annotations; the crop is an overlay drawn last.
-        for annotation in visibleAnnotations where AnnotationEffects.supports(annotation.kind) {
-            drawEffect(annotation, in: bounds, magnification: state.magnification)
+        let effects = visibleAnnotations.filter { AnnotationEffects.supports($0.kind) && $0.frame.cgRect.intersects(visibleRect) }
+        effectPreviews.retainRequests(effects.map { ($0.kind, sourceRegion(for: $0, bounds: bounds, visibleRect: visibleRect)) })
+        for annotation in effects {
+            drawEffect(annotation, in: bounds, visibleRect: visibleRect, magnification: state.magnification)
         }
         for annotation in visibleAnnotations
         where !AnnotationEffects.supports(annotation.kind) && annotation.kind != .crop {
@@ -124,10 +122,19 @@ final class EditorCanvasRenderer {
         RichTextBridge.attributedString(for: annotation).draw(with: textRect, options: options)
     }
 
-    private func drawEffect(_ annotation: Annotation, in bounds: CGRect, magnification: CGFloat) {
+    private func drawEffect(_ annotation: Annotation, in bounds: CGRect, visibleRect: CGRect, magnification: CGFloat) {
         let frame = annotation.frame.cgRect
-        if let preview = effectPreviewImage(kind: annotation.kind) {
-            drawCanvasImage(preview, in: bounds, clippedTo: frame)
+        let region = sourceRegion(for: annotation, bounds: bounds, visibleRect: visibleRect)
+        if let preview = effectPreviews.preview(kind: annotation.kind, region: region) {
+            let destination = CGRect(x: region.minX * bounds.width / CGFloat(image.width),
+                                     y: region.minY * bounds.height / CGFloat(image.height),
+                                     width: region.width * bounds.width / CGFloat(image.width),
+                                     height: region.height * bounds.height / CGFloat(image.height))
+            drawCanvasImage(preview, in: bounds, clippedTo: frame, destination: destination)
+        } else {
+            // Never expose unfiltered pixels while an effect preview is being prepared.
+            NSColor.black.setFill()
+            NSBezierPath(rect: frame).fill()
         }
         let outline = NSBezierPath(rect: frame)
         NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
@@ -255,32 +262,25 @@ final class EditorCanvasRenderer {
         }
     }
 
-    private func drawCanvasImage(_ canvasImage: CGImage, in bounds: CGRect, clippedTo clipRect: CGRect? = nil) {
+    private func drawCanvasImage(_ canvasImage: CGImage, in bounds: CGRect, clippedTo clipRect: CGRect? = nil, destination: CGRect? = nil) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
         if let clipRect { context.clip(to: clipRect) }
         context.translateBy(x: 0, y: bounds.height)
         context.scaleBy(x: 1, y: -1)
-        context.draw(canvasImage, in: bounds)
+        let rect = destination.map { CGRect(x: $0.minX, y: bounds.height - $0.maxY, width: $0.width, height: $0.height) } ?? bounds
+        context.draw(canvasImage, in: rect)
         context.restoreGState()
     }
 
-    private func effectPreviewImage(kind: AnnotationKind) -> CGImage? {
-        let key = kind.rawValue as NSString
-        if let cached = effectPreviewCache.object(forKey: key) { return cached }
-        guard let preview = makeEffectPreview(kind: kind) else { return nil }
-        effectPreviewCache.setObject(preview, forKey: key, cost: preview.bytesPerRow * preview.height)
-        return preview
-    }
-
-    private func makeEffectPreview(kind: AnnotationKind) -> CGImage? {
-        AnnotationEffects.render(
-            kind: kind,
-            from: image,
-            region: CGRect(x: 0, y: 0, width: image.width, height: image.height),
-            strength: effectStrength,
-            context: effectContext
-        )?.image
+    private func sourceRegion(for annotation: Annotation, bounds: CGRect, visibleRect: CGRect) -> CGRect {
+        let frame = annotation.frame.cgRect.standardized.intersection(visibleRect).intersection(bounds)
+        guard !frame.isNull, bounds.width > 0, bounds.height > 0 else { return .null }
+        return CGRect(x: frame.minX * CGFloat(image.width) / bounds.width,
+                      y: frame.minY * CGFloat(image.height) / bounds.height,
+                      width: frame.width * CGFloat(image.width) / bounds.width,
+                      height: frame.height * CGFloat(image.height) / bounds.height).integral
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
     }
 
     private func drawSelectionHandle(at point: CGPoint, magnification: CGFloat) {

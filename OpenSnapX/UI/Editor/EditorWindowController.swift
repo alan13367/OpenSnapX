@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 
 private struct EditorEdits {
     var annotations: [Annotation] = []
@@ -21,6 +22,8 @@ private struct EnhancePreviewImages: @unchecked Sendable {
     var before: CGImage
     var currentContent: CGImage
     var proposedContent: CGImage
+    var currentPixelSize: CGSize
+    var proposedPixelSize: CGSize
 }
 
 @MainActor
@@ -45,13 +48,17 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     private let toolbar: EditorToolbarController
     private let scrollView = NSScrollView()
     private var persistTask: Task<Void, Never>?
+    private var exportTask: Task<Void, Never>?
+    private var ocrTask: Task<Void, Never>?
     private let noticePresenter = EditorNoticePresenter()
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "OpenSnapX", category: "EditorPersistence")
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
     private var backdropPanelController: BackdropPanelController?
     private var smartRedactPanelController: SmartRedactPanelController?
     private var enhanceScreenshotPanelController: EnhanceScreenshotPanelController?
     private var enhancementPreparationTask: Task<Void, Never>?
+    private var enhancementGeneration = UUID()
     private var enhancementProgressWindow: NSPanel?
     private var isDiscardingCapture = false
     private var isPreparingEnhancement = false
@@ -191,6 +198,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             self.mouseMonitor = nil
         }
         persistTask?.cancel()
+        exportTask?.cancel()
+        ocrTask?.cancel()
         enhancementPreparationTask?.cancel()
         finishEnhancementPreparation()
         noticePresenter.dismissImmediately()
@@ -208,7 +217,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             do {
                 try await historyStore.save(session)
                 onSessionSaved(session.id)
-            } catch { return }
+            } catch {
+                logger.error("Final editor save failed: \(error.localizedDescription, privacy: .private)")
+            }
         }
     }
 
@@ -639,9 +650,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             noticePresenter.show("Click text or drag across regions to copy", style: .tip)
             return
         }
-        Task {
+        guard ocrTask == nil else { return }
+        ocrTask = Task {
+            defer { ocrTask = nil }
             do {
                 let results = try await ocrService.recognize(ImagePayload(image: sourceImage))
+                try Task.checkCancellation()
                 session.ocrResults = results
                 canvas.ocrResults = results
                 canvas.isOCRSelectionActive = !results.isEmpty
@@ -649,13 +663,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     hasResults: !results.isEmpty,
                     isSelectionActive: canvas.isOCRSelectionActive
                 )
-                schedulePersist()
+                schedulePersist(cancellingExport: false)
                 if !results.isEmpty {
                     noticePresenter.show("Text ready — click or drag across regions to copy", style: .success)
                 } else {
                     noticePresenter.show("No text recognized", style: .information)
                 }
-            } catch { present(error) }
+            } catch is CancellationError { }
+            catch { present(error) }
         }
     }
 
@@ -748,6 +763,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         let canvasSize = session.manifest.outputPixelSize
         let annotations = session.annotations
         let renderer = self.renderer
+        enhancementGeneration = UUID()
+        let generation = enhancementGeneration
         enhancementPreparationTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -757,15 +774,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     annotations: annotations
                 )
                 try Task.checkCancellation()
-                let previews = try await Task.detached(priority: .userInitiated) {
+                let previews = try await CancellableWorker.run {
                     try Self.makeEnhancementPreviews(
                         source: source,
                         session: currentSession,
                         suggestion: suggestion,
                         renderer: renderer
                     )
-                }.value
+                }
                 try Task.checkCancellation()
+                guard self.enhancementGeneration == generation else { return }
                 guard self.isPreparingEnhancement, self.window?.isVisible == true else {
                     self.finishEnhancementPreparation()
                     return
@@ -777,6 +795,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     beforeImage: previews.before,
                     currentContentImage: previews.currentContent,
                     proposedContentImage: previews.proposedContent,
+                    currentContentPixelSize: previews.currentPixelSize,
+                    proposedContentPixelSize: previews.proposedPixelSize,
                     suggestion: suggestion
                 ) { [weak self] suggestion in
                     self?.applyEnhancement(suggestion)
@@ -787,8 +807,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     self?.enhanceScreenshotPanelController = nil
                 }
             } catch is CancellationError {
+                guard self.enhancementGeneration == generation else { return }
                 self.finishEnhancementPreparation()
             } catch {
+                guard self.enhancementGeneration == generation else { return }
                 self.finishEnhancementPreparation()
                 if self.window?.isVisible == true {
                     self.present(error)
@@ -803,6 +825,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     }
 
     private func finishEnhancementPreparation() {
+        enhancementGeneration = UUID()
         dismissEnhancementProgressSheet()
         isPreparingEnhancement = false
         enhancementPreparationTask = nil
@@ -824,11 +847,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         suggestion: ScreenshotEnhancementSuggestion,
         renderer: any ImageRenderer
     ) throws -> EnhancePreviewImages {
-        let before = try renderer.render(
-            source: source,
-            session: session,
-            options: ExportOptions(flattenAnnotations: true)
-        ).image
         var currentContentSession = session
         currentContentSession.manifest.backdrop = BackdropConfiguration()
         let currentContent = try renderer.render(
@@ -836,20 +854,23 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
             session: currentContentSession,
             options: ExportOptions(flattenAnnotations: true)
         ).image
+        let before = session.manifest.backdrop.isEnabled
+            ? try renderer.render(source: source, session: session, options: ExportOptions()).image
+            : currentContent
         var proposedContentSession = currentContentSession
         if let cropFrame = suggestion.cropFrame {
             proposedContentSession.annotations.removeAll { $0.kind == .crop }
             proposedContentSession.annotations.append(Annotation(kind: .crop, frame: cropFrame))
         }
-        let proposedContent = try renderer.render(
-            source: source,
-            session: proposedContentSession,
-            options: ExportOptions(flattenAnnotations: true)
+        let proposedContent = suggestion.cropFrame == nil ? currentContent : try renderer.render(
+            source: source, session: proposedContentSession, options: ExportOptions()
         ).image
         return EnhancePreviewImages(
-            before: before,
-            currentContent: currentContent,
-            proposedContent: proposedContent
+            before: try ImageCodec.thumbnail(from: before, maximumPixelSize: 1024),
+            currentContent: try ImageCodec.thumbnail(from: currentContent, maximumPixelSize: 1024),
+            proposedContent: try ImageCodec.thumbnail(from: proposedContent, maximumPixelSize: 1024),
+            currentPixelSize: CGSize(width: currentContent.width, height: currentContent.height),
+            proposedPixelSize: CGSize(width: proposedContent.width, height: proposedContent.height)
         )
     }
 
@@ -914,43 +935,52 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
     /// The toolbar Copy button finishes the capture; ⌘C with nothing selected
     /// copies and keeps editing.
     private func copyRendered(closingWindow: Bool) {
-        Task {
+        canvas.commitTextEditing()
+        exportTask?.cancel()
+        exportTask = Task {
             do {
                 await exportService.copy(
                     try await renderedImage(),
                     displayScale: session.manifest.displayScale
                 )
+                try Task.checkCancellation()
                 if closingWindow {
                     window?.close()
                 } else {
                     noticePresenter.show("Image copied", style: .success)
                 }
-            } catch {
-                present(error)
-            }
+            } catch is CancellationError { }
+            catch { present(error) }
         }
     }
 
     @objc private func saveRendered() {
-        Task {
+        canvas.commitTextEditing()
+        exportTask?.cancel()
+        let snapshot = session
+        let source = ImagePayload(image: sourceImage)
+        let renderer = self.renderer
+        let options = exportOptionsProvider().normalized
+        exportTask = Task {
             do {
-                let options = exportOptionsProvider().normalized
                 _ = try await exportService.save(
-                    try await renderedImage(options: options),
-                    suggestedName: exportService.defaultFilename(
-                        format: options.format,
-                        date: session.manifest.createdAt
-                    ),
-                    options: options,
-                    displayScale: session.manifest.displayScale
-                )
-            } catch { present(error) }
+                    suggestedName: exportService.defaultFilename(format: options.format, date: snapshot.manifest.createdAt),
+                    options: options, displayScale: snapshot.manifest.displayScale
+                ) { selectedOptions in
+                    try await CancellableWorker.run {
+                        try renderer.render(source: source, session: snapshot, options: selectedOptions)
+                    }
+                }
+            } catch is CancellationError { }
+            catch { present(error) }
         }
     }
 
     @objc private func shareRendered() {
         let anchor = toolbar.sharingAnchor
-        Task {
+        canvas.commitTextEditing()
+        exportTask?.cancel()
+        exportTask = Task {
             do {
                 let options = exportOptionsProvider().normalized
                 try await exportService.share(
@@ -964,7 +994,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                     relativeTo: anchor.rect,
                     of: anchor.view
                 )
-            } catch { present(error) }
+            } catch is CancellationError { }
+            catch { present(error) }
         }
     }
 
@@ -973,9 +1004,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         let renderer = self.renderer
         let source = ImagePayload(image: sourceImage)
         let session = self.session
-        return try await Task.detached(priority: .userInitiated) {
-            try renderer.render(source: source, session: session, options: options).image
-        }.value
+        return try await CancellableWorker.run {
+            try renderer.render(source: source, session: session, options: options)
+        }.image
     }
 
     private func copyOCRResults(_ results: [OCRResult]) {
@@ -989,7 +1020,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         }
     }
 
-    private func schedulePersist() {
+    private func schedulePersist(cancellingExport: Bool = true) {
+        if cancellingExport { exportTask?.cancel() }
         guard retainsCaptureInHistory else { return }
         persistTask?.cancel()
         let session = self.session
@@ -1002,7 +1034,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
                 try await historyStore.save(session)
                 guard !Task.isCancelled else { return }
                 onSessionSaved(session.id)
-            } catch { return }
+            } catch is CancellationError { }
+            catch {
+                logger.error("Could not save editor edits: \(error.localizedDescription, privacy: .private)")
+                if window?.isVisible == true { noticePresenter.show("Could not save edits to History", style: .information) }
+            }
         }
     }
 
@@ -1026,7 +1062,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Editor
         persistTask = nil
         guard retainsCaptureInHistory, !isDiscardingCapture else { return }
         guard (try? await waitForInitialPersistence()) != nil else { return }
-        try? await historyStore.save(session)
+        do { try await historyStore.save(session) }
+        catch { logger.error("Editor termination save failed: \(error.localizedDescription, privacy: .private)") }
     }
 
     private func present(_ error: Error) {

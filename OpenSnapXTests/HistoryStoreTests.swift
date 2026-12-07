@@ -223,6 +223,135 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertTrue(remaining.isEmpty)
         XCTAssertTrue(rootContents.isEmpty)
     }
+    func testMetadataProjectionsDoNotDecodeEditFilesAndRevisionKeysAreUnique() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        let package = root.appendingPathComponent("\(session.id.uuidString).opensnapx")
+        let sourceBefore = try Data(contentsOf: package.appendingPathComponent("source.png"))
+        let first = try await store.summary(id: session.id)
+        try await store.save(session)
+        let second = try await store.summary(id: session.id)
+        try await store.save(session)
+        let third = try await store.summary(id: session.id)
+        XCTAssertEqual(Set([first.thumbnailKey, second.thumbnailKey, third.thumbnailKey]).count, 3)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("source.png")), sourceBefore)
+        try Data("invalid annotations".utf8).write(to: package.appendingPathComponent("annotations.json"))
+        let summaries = await store.summaries()
+        XCTAssertEqual(summaries.map(\.id), [session.id])
+        let statistics = await store.statistics()
+        XCTAssertEqual(statistics.captureCount, 1)
+        _ = try await store.thumbnail(id: session.id)
+    }
+
+    func testDuplicateCreationDoesNotReplaceAnExistingPackage() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let capture = CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region)
+        _ = try await store.create(from: capture)
+        let source = root.appendingPathComponent("\(capture.id.uuidString).opensnapx/source.png")
+        let before = try Data(contentsOf: source)
+        do { _ = try await store.create(from: capture); XCTFail("Duplicate IDs must be rejected") } catch { }
+        XCTAssertEqual(try Data(contentsOf: source), before)
+    }
+
+    func testOlderSaveCannotOverwriteNewerRevision() async throws {
+        let renderer = ControlledHistoryRenderer()
+        defer { renderer.release.signal() }
+        let store = LocalHistoryStore(rootURL: root, renderer: renderer)
+        let original = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        var older = original
+        older.annotations = [Annotation(kind: .counter, frame: CanvasRect(.zero), counter: 1)]
+        var newer = original
+        newer.annotations = [Annotation(kind: .counter, frame: CanvasRect(.zero), counter: 2)]
+        let snapshot = older
+        let first = Task { try await store.save(snapshot) }
+        try await waitUntil { renderer.hasStarted() }
+        try await store.save(newer)
+        renderer.release.signal()
+        try await first.value
+        let loaded = try await store.load(id: original.id).0
+        XCTAssertEqual(loaded.annotations.first?.counter, 2)
+    }
+
+    func testDeletionInvalidatesAnInFlightSave() async throws {
+        let renderer = ControlledHistoryRenderer()
+        defer { renderer.release.signal() }
+        let store = LocalHistoryStore(rootURL: root, renderer: renderer)
+        var session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        session.annotations = [Annotation(kind: .counter, frame: CanvasRect(.zero), counter: 1)]
+        let snapshot = session
+        let saving = Task { try await store.save(snapshot) }
+        try await waitUntil { renderer.hasStarted() }
+        try await store.delete(id: session.id)
+        renderer.release.signal()
+        try await saving.value
+        let remaining = await store.list()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testCorruptAnnotationsAreNotLoadedAsAnEditableEmptySession() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        let url = root.appendingPathComponent("\(session.id.uuidString).opensnapx/annotations.json")
+        let damaged = Data("truncated edit data".utf8)
+        try damaged.write(to: url)
+        do {
+            _ = try await store.load(id: session.id)
+            XCTFail("Corrupt edits were silently discarded")
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: url), damaged)
+    }
+
+    func testMissingAnnotationsAreRejectedButMissingOCRRemainsCompatible() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        let session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        let package = root.appendingPathComponent("\(session.id.uuidString).opensnapx")
+        try FileManager.default.removeItem(at: package.appendingPathComponent("ocr.json"))
+        let loaded = try await store.load(id: session.id).0
+        XCTAssertTrue(loaded.ocrResults.isEmpty)
+        try FileManager.default.removeItem(at: package.appendingPathComponent("annotations.json"))
+        do { _ = try await store.load(id: session.id); XCTFail("Missing edits must not become an empty session") } catch { }
+    }
+
+    func testCorruptDerivedThumbnailRegeneratesWithoutChangingEdits() async throws {
+        let store = LocalHistoryStore(rootURL: root)
+        var session = try await store.create(from: CaptureResult(image: try solidImage(width: 32, height: 24), mode: .region))
+        session.annotations = [Annotation(kind: .redact, frame: CanvasRect(CGRect(x: 0, y: 0, width: 16, height: 24)))]
+        try await store.save(session)
+        let package = root.appendingPathComponent("\(session.id.uuidString).opensnapx")
+        let source = try Data(contentsOf: package.appendingPathComponent("source.png"))
+        try Data("invalid JPEG".utf8).write(to: package.appendingPathComponent("thumbnail.jpg"))
+        let thumbnail = try await store.thumbnail(id: session.id)
+        XCTAssertGreaterThan(darkPixelCount(in: thumbnail.image), 40)
+        let loaded = try await store.load(id: session.id).0
+        XCTAssertEqual(loaded.annotations, session.annotations)
+        XCTAssertEqual(try Data(contentsOf: package.appendingPathComponent("source.png")), source)
+    }
+
+    func testFailedPackageCommitPreservesEntirePreviousRevision() async throws {
+        let store = LocalHistoryStore(rootURL: root, committer: FailingHistoryCommitter())
+        var session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        let package = root.appendingPathComponent("\(session.id.uuidString).opensnapx")
+        let filenames = ["manifest.json", "annotations.json", "ocr.json", "source.png", "thumbnail.jpg"]
+        let before = try filenames.map { try Data(contentsOf: package.appendingPathComponent($0)) }
+        session.annotations = [Annotation(kind: .redact, frame: CanvasRect(CGRect(x: 0, y: 0, width: 4, height: 4)))]
+        do { try await store.save(session); XCTFail("Commit should fail") } catch { }
+        let after = try filenames.map { try Data(contentsOf: package.appendingPathComponent($0)) }
+        XCTAssertEqual(after, before)
+        let reopened = try await LocalHistoryStore(rootURL: root).load(id: session.id).0
+        XCTAssertTrue(reopened.annotations.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [package.lastPathComponent])
+    }
+
+    func testNonvisualSaveDoesNotRenderAThumbnail() async throws {
+        let renderer = ControlledHistoryRenderer()
+        let store = LocalHistoryStore(rootURL: root, renderer: renderer)
+        var session = try await store.create(from: CaptureResult(image: try solidImage(width: 8, height: 8), mode: .region))
+        session.ocrResults = [OCRResult(text: "text", confidence: 1, normalizedBounds: CanvasRect(.zero))]
+        try await store.save(session)
+        _ = try await store.thumbnail(id: session.id)
+        XCTAssertEqual(renderer.renderCount(), 0)
+    }
+
 }
 
 extension HistoryStoreTests {
@@ -256,4 +385,25 @@ func solidImage(
     context.setFillColor(color)
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     return context.makeImage()!
+}
+
+private final class ControlledHistoryRenderer: ImageRenderer, @unchecked Sendable {
+    let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var started = false
+    private var count = 0
+    func hasStarted() -> Bool { lock.withLock { started } }
+    func renderCount() -> Int { lock.withLock { count } }
+    func render(source: ImagePayload, session: CaptureSession, options: ExportOptions) throws -> ImagePayload {
+        lock.withLock { count += 1 }
+        if session.annotations.first?.counter == 1 {
+            lock.withLock { started = true }
+            guard release.wait(timeout: .now() + 5) == .success else { throw CancellationError() }
+        }
+        return source
+    }
+}
+
+private struct FailingHistoryCommitter: HistoryPackageCommitting {
+    func commit(staged: URL, destination: URL) throws { throw CocoaError(.fileWriteUnknown) }
 }

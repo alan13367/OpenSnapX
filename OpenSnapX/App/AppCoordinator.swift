@@ -53,6 +53,9 @@ final class AppCoordinator: NSObject {
     private var latestEditorID: UUID?
     private var textReviewControllers: [UUID: TextReviewWindowController] = [:]
     private var scrollingController: ScrollingCaptureController?
+    private var captureTask: Task<Void, Never>?
+    private var historyRefreshGeneration = UUID()
+    private var historyItemGenerations: [UUID: UUID] = [:]
     private var shortcutConflicts: [ShortcutAction] = []
     private let noticePresenter = AppNoticePresenter()
     private var historyCleanupTask: Task<Void, Never>?
@@ -77,6 +80,9 @@ final class AppCoordinator: NSObject {
     }
 
     func stop() {
+        captureTask?.cancel()
+        scrollingController?.cancel()
+        overlayController.cancel()
         historyCleanupTask?.cancel()
         historyCleanupTask = nil
         mcpServer.stop()
@@ -231,12 +237,14 @@ final class AppCoordinator: NSObject {
     }
 
     private func performCapture(mode: CaptureMode) {
+        guard captureTask == nil else { return }
         guard permissionService.isAuthorized else {
             showOnboarding()
             return
         }
         logger.info("Starting \(mode.rawValue, privacy: .public) capture")
-        Task {
+        captureTask = Task {
+            defer { captureTask = nil }
             do {
                 let result: CaptureResult
                 if mode == .display {
@@ -286,8 +294,11 @@ final class AppCoordinator: NSObject {
                         result = try await captureService.capture(request)
                     }
                 }
+                try Task.checkCancellation()
                 playCaptureSoundIfNeeded(for: result.mode)
                 try await completeCapture(result)
+            } catch is CancellationError {
+                logger.debug("Capture cancelled")
             } catch OpenSnapXError.selectionCancelled {
                 logger.debug("Capture cancelled")
             } catch {
@@ -500,7 +511,7 @@ final class AppCoordinator: NSObject {
     }
 
     @objc private func showHistory() {
-        let controller = historyController ?? HistoryWindowController()
+        let controller = historyController ?? HistoryWindowController(historyStore: historyStore)
         controller.onOpen = { [weak self] id in self?.openEditor(id: id) }
         controller.onCopy = { [weak self] id in
             self?.withHistoryImage(id: id) { image, displayScale in
@@ -514,7 +525,8 @@ final class AppCoordinator: NSObject {
         }
         controller.onDelete = { [weak self] ids in self?.deleteHistory(ids: ids) }
         historyController = controller
-        Task { await refreshHistoryWindow(controller); controller.show() }
+        controller.show()
+        Task { await refreshHistoryWindow(controller) }
     }
 
     @objc private func showSettings() {
@@ -729,32 +741,32 @@ final class AppCoordinator: NSObject {
     }
 
     private func refreshHistoryWindow(_ controller: HistoryWindowController) async {
-        let sessions = await historyStore.list()
-        // Concurrent thumbnail loads: previously serial N+1 file I/O blocked
-        // the history window on large libraries.
-        let thumbnails: [UUID: CGImage] = await withTaskGroup(of: (UUID, CGImage?).self) { group in
-            for session in sessions {
-                group.addTask { [historyStore] in
-                    let image = try? await historyStore.thumbnail(id: session.id)
-                    return (session.id, image?.image)
-                }
-            }
-            var merged: [UUID: CGImage] = [:]
-            for await (id, image) in group {
-                if let image { merged[id] = image }
-            }
-            return merged
-        }
-        controller.update(sessions, thumbnails: thumbnails)
+        let generation = UUID()
+        historyRefreshGeneration = generation
+        let summaries = await historyStore.summaries()
+        guard historyRefreshGeneration == generation else { return }
+        controller.update(summaries)
     }
 
     private func historySessionDidChange(id: UUID) {
         refreshHistoryStatisticsIfVisible()
         guard let controller = historyController, controller.window?.isVisible == true else { return }
+        let generation = UUID()
+        historyItemGenerations[id] = generation
         Task {
-            guard let session = await historyStore.list().first(where: { $0.id == id }),
-                  let thumbnail = try? await historyStore.thumbnail(id: id) else { return }
-            controller.update(session: session, thumbnail: thumbnail.image)
+            defer {
+                if historyItemGenerations[id] == generation { historyItemGenerations[id] = nil }
+            }
+            guard let session = try? await historyStore.summary(id: id),
+                  let thumbnail = try? await historyStore.thumbnail(id: id),
+                  let current = try? await historyStore.summary(id: id),
+                  current.thumbnailKey == session.thumbnailKey,
+                  historyItemGenerations[id] == generation else { return }
+            // A previously started full refresh must not overwrite this newer item.
+            historyRefreshGeneration = UUID()
+            if !controller.update(session: session, thumbnail: thumbnail.image) {
+                await refreshHistoryWindow(controller)
+            }
         }
     }
 

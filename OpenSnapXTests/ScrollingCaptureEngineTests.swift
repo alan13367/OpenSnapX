@@ -14,6 +14,10 @@ final class ScrollingCaptureEngineTests: XCTestCase {
         XCTAssertEqual(stitched.image.width, 96)
         XCTAssertEqual(stitched.image.height, 400)
         XCTAssertEqual(try rgbaBytes(stitched.image), try rgbaBytes(long))
+        let planned = try engine.stitch([ImagePayload(image: first), ImagePayload(image: second)], matches: [match])
+        XCTAssertEqual(try rgbaBytes(planned.image), try rgbaBytes(long))
+        XCTAssertThrowsError(try engine.stitch([ImagePayload(image: first), ImagePayload(image: second)], matches: []))
+        XCTAssertThrowsError(try engine.stitch([ImagePayload(image: first), ImagePayload(image: second)], matches: [ScrollStitchMatch(overlapRows: 240, score: 0)]))
     }
 
     func testRejectsFramesWithoutReliableOverlap() throws {
@@ -30,6 +34,21 @@ final class ScrollingCaptureEngineTests: XCTestCase {
         XCTAssertFalse(budget.reserveFrame(width: 4, height: 4, bytesPerRow: 16, overlapRows: 2))
         XCTAssertEqual(budget.retainedImageBytes, 64)
         XCTAssertEqual(budget.outputHeight, 4)
+    }
+
+    func testBudgetReservesTransientAcquisitionAndMatcherMemory() {
+        var budget = ScrollingCaptureBudget(maximumWorkingBytes: 200)
+        XCTAssertTrue(budget.reserveFrame(width: 4, height: 4, bytesPerRow: 16, overlapRows: 0))
+        XCTAssertFalse(budget.canAcquireFrame(width: 4, height: 4, bytesPerRow: 16))
+        XCTAssertFalse(budget.canAcquireFrame(width: Int.max, height: Int.max, bytesPerRow: Int.max))
+    }
+
+    func testScrollingSourceRectUsesDisplayLocalPointsAtNativeScale() throws {
+        let pixels = CGRect(x: 400, y: 240, width: 1000, height: 600)
+        let size = CGSize(width: 5120, height: 2880)
+        XCTAssertEqual(try ScreenCaptureService.scrollingSourceRect(for: pixels, captureSize: size, displayScale: 2), CGRect(x: 200, y: 120, width: 500, height: 300))
+        XCTAssertEqual(try ScreenCaptureService.scrollingSourceRect(for: pixels, captureSize: size, displayScale: 1), pixels)
+        XCTAssertThrowsError(try ScreenCaptureService.scrollingSourceRect(for: CGRect(x: -1, y: 0, width: 10, height: 10), captureSize: size, displayScale: 2))
     }
 
     private func stripedImage(width: Int, height: Int) throws -> CGImage {

@@ -172,6 +172,18 @@ final class MCPProtocolTests: XCTestCase {
 }
 
 final class MCPToolServiceTests: XCTestCase {
+    func testAlreadyCancelledCaptureReturnsCancellationInsteadOfRunning() async throws {
+        let fixtures = try MCPFixtures()
+        let service = MCPToolService(windowService: fixtures.windowService, ocrService: fixtures.ocrService, permissionChecker: { true })
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await service.callTool(name: MCPToolService.captureWindowToolName, arguments: ["window_id": .integer(Int64(fixtures.windowService.capture.window.id))])
+        }
+        let result = await task.value
+        XCTAssertTrue(result.isError)
+        XCTAssertEqual(result.structuredContent?.objectValue?["error"]?.objectValue?["code"], .string("request_cancelled"))
+    }
+
     func testListWindowsDefaultsToAvailableWindows() async throws {
         let fixtures = try MCPFixtures()
         let service = MCPToolService(

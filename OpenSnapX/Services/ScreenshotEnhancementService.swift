@@ -33,7 +33,7 @@ struct LocalScreenshotEnhancementService: ScreenshotEnhancementService {
         canvasSize: CGSize,
         annotations: [Annotation]
     ) async throws -> ScreenshotEnhancementSuggestion {
-        try await Task.detached(priority: .userInitiated) {
+        try await CancellableWorker.run {
             try Task.checkCancellation()
             let analysis = try Self.pixelBuffer(for: image.image, maximumDimension: 512)
             let palette = try Self.pixelBuffer(for: image.image, maximumDimension: 40)
@@ -50,7 +50,7 @@ struct LocalScreenshotEnhancementService: ScreenshotEnhancementService {
                 backdrop: Self.adaptiveBackdrop(buffer: palette, canvasSize: croppedSize),
                 uncroppedBackdrop: Self.adaptiveBackdrop(buffer: palette, canvasSize: canvasSize)
             )
-        }.value
+        }
     }
 
     static func uniformBorderCrop(

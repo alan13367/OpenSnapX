@@ -6,6 +6,8 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
     private let onApply: (ScreenshotEnhancementSuggestion) -> Void
     private let currentContentImage: CGImage
     private let proposedContentImage: CGImage
+    private let currentPixelSize: CGSize
+    private let proposedPixelSize: CGSize
     private let controls: BackdropControlsView
     private let afterPreview: BackdropPreviewView
     private let trimBorders: NSButton
@@ -14,6 +16,8 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
         beforeImage: CGImage,
         currentContentImage: CGImage,
         proposedContentImage: CGImage,
+        currentContentPixelSize: CGSize? = nil,
+        proposedContentPixelSize: CGSize? = nil,
         suggestion: ScreenshotEnhancementSuggestion,
         onApply: @escaping (ScreenshotEnhancementSuggestion) -> Void
     ) {
@@ -21,14 +25,15 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
         self.onApply = onApply
         self.currentContentImage = currentContentImage
         self.proposedContentImage = proposedContentImage
+        let currentSize = currentContentPixelSize ?? CGSize(width: currentContentImage.width, height: currentContentImage.height)
+        let proposedSize = proposedContentPixelSize ?? CGSize(width: proposedContentImage.width, height: proposedContentImage.height)
+        currentPixelSize = currentSize
+        proposedPixelSize = proposedSize
         let initialBackdrop = suggestion.backdrop(trimBorders: suggestion.cropFrame != nil)
         controls = BackdropControlsView(configuration: initialBackdrop)
         afterPreview = BackdropPreviewView(
             image: suggestion.cropFrame == nil ? currentContentImage : proposedContentImage,
-            imagePixelSize: {
-                let image = suggestion.cropFrame == nil ? currentContentImage : proposedContentImage
-                return CGSize(width: image.width, height: image.height)
-            }(),
+            imagePixelSize: suggestion.cropFrame == nil ? currentSize : proposedSize,
             configuration: initialBackdrop
         )
         trimBorders = NSButton(
@@ -143,7 +148,7 @@ final class EnhanceScreenshotPanelController: NSWindowController, NSWindowDelega
     @objc private func trimChanged() {
         let trimEnabled = trimBorders.state == .on
         let image = trimEnabled ? proposedContentImage : currentContentImage
-        afterPreview.updateImage(image, pixelSize: CGSize(width: image.width, height: image.height))
+        afterPreview.updateImage(image, pixelSize: trimEnabled ? proposedPixelSize : currentPixelSize)
         let sizedBackdrop = suggestion.backdrop(trimBorders: trimEnabled)
         var configuration = controls.configuration
         configuration.padding = sizedBackdrop.padding

@@ -134,6 +134,14 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
                 height: max(1, Int(captureSize.height)),
                 includeCursor: request.includeCursor
             )
+            if request.mode == .scrolling, let selection = request.selection?.cgRect.standardized.integral {
+                configuration.sourceRect = try Self.scrollingSourceRect(for: selection, captureSize: captureSize, displayScale: displayScale)
+                configuration.width = Int(selection.width)
+                configuration.height = Int(selection.height)
+                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                return CaptureResult(image: image, mode: request.mode, displayScale: displayScale, sourceRect: CanvasRect(selection))
+            }
+
             let fullImage = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: configuration
@@ -386,6 +394,16 @@ final class ScreenCaptureService: CaptureService, WindowCaptureService, @uncheck
             guard alpha > 0.01 else { return nil }
             return (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value
         }
+    }
+
+    static func scrollingSourceRect(for selection: CGRect, captureSize: CGSize, displayScale: Double) throws -> CGRect {
+        let pixels = selection.standardized.integral
+        guard displayScale.isFinite, displayScale >= 1,
+              !pixels.isEmpty, CGRect(origin: .zero, size: captureSize).contains(pixels) else {
+            throw OpenSnapXError.captureFailed("The selected area is outside the display.")
+        }
+        return CGRect(x: pixels.minX / displayScale, y: pixels.minY / displayScale,
+                      width: pixels.width / displayScale, height: pixels.height / displayScale)
     }
 
     private func resolveDisplay(_ requestedID: UInt32?, in displays: [SCDisplay]) -> SCDisplay? {

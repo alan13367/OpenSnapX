@@ -18,6 +18,7 @@ final class SmartRedactPreviewView: NSView {
         self.canvasSize = canvasSize
         self.existingAnnotations = existingAnnotations
         super.init(frame: .zero)
+        renderer.onPreviewReady = { [weak self] in self?.needsDisplay = true }
         wantsLayer = true
         layer?.cornerRadius = 8
         setAccessibilityRole(.image)
@@ -60,6 +61,7 @@ final class SmartRedactPreviewView: NSView {
         }
         renderer.draw(
             in: CGRect(origin: .zero, size: canvasSize),
+            visibleRect: CGRect(origin: .zero, size: canvasSize),
             state: EditorCanvasRenderState(annotations: existingAnnotations + proposed, magnification: scale)
         )
         for suggestion in suggestions {

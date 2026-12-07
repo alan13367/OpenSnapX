@@ -294,23 +294,6 @@ private final class MCPUnixSocketListener: @unchecked Sendable {
             if connectionFlags >= 0 {
                 _ = fcntl(descriptor, F_SETFL, connectionFlags & ~O_NONBLOCK)
             }
-            var noSigPipe: Int32 = 1
-            _ = setsockopt(
-                descriptor,
-                SOL_SOCKET,
-                SO_NOSIGPIPE,
-                &noSigPipe,
-                socklen_t(MemoryLayout<Int32>.size)
-            )
-            var sendTimeout = timeval(tv_sec: 30, tv_usec: 0)
-            _ = setsockopt(
-                descriptor,
-                SOL_SOCKET,
-                SO_SNDTIMEO,
-                &sendTimeout,
-                socklen_t(MemoryLayout<timeval>.size)
-            )
-
             let connection = MCPUnixConnection(
                 descriptor: descriptor,
                 maximumRequestBytes: Self.maximumRequestBytes,
@@ -352,40 +335,63 @@ private final class MCPUnixSocketListener: @unchecked Sendable {
     }
 }
 
-private final class MCPUnixConnection: @unchecked Sendable {
+/// All descriptor I/O and final closure belong to `queue`. At most two responses
+/// are generated/delivered globally, each bounded to 192 MiB of serialized output.
+final class MCPUnixConnection: @unchecked Sendable {
+    static let maximumResponseBytes = 192 * 1024 * 1024
+    private static let responseCapacity = AsyncWorkLimiter(limit: 2)
+
     private let descriptor: Int32
     private let maximumRequestBytes: Int
     private let maximumPendingMessages: Int
+    private let maximumResponseBytes: Int
+    private let writeIdleTimeout: TimeInterval
     private let queue: DispatchQueue
-    private let writeQueue: DispatchQueue
     private let session: MCPClientSession
     private let stateLock = NSLock()
+    private var closed = false
+    private var queuedWriteBytes = 0
+    var outstandingWriteBytes: Int { stateLock.withLock { queuedWriteBytes } }
 
     private var source: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var writeTimer: DispatchSourceTimer?
+    private var response: Data?
+    private var responseOffset = 0
+    private var writeContinuation: CheckedContinuation<Void, Error>?
     private var buffer = Data()
     private var pendingMessages: [Data] = []
     private var processingTask: Task<Void, Never>?
     private var processingGeneration: UInt64 = 0
-    private var closed = false
-
     var onClose: (@Sendable () -> Void)?
 
-    init(
-        descriptor: Int32,
-        maximumRequestBytes: Int,
-        maximumPendingMessages: Int,
-        toolHandler: any MCPToolHandling,
-        onToolActivity: @escaping @Sendable (Bool) -> Void
-    ) {
+    init(descriptor: Int32, maximumRequestBytes: Int, maximumPendingMessages: Int,
+         toolHandler: any MCPToolHandling, onToolActivity: @escaping @Sendable (Bool) -> Void,
+         maximumResponseBytes: Int = MCPUnixConnection.maximumResponseBytes,
+         writeIdleTimeout: TimeInterval = 30) {
         self.descriptor = descriptor
         self.maximumRequestBytes = maximumRequestBytes
         self.maximumPendingMessages = maximumPendingMessages
+        self.maximumResponseBytes = maximumResponseBytes
+        self.writeIdleTimeout = writeIdleTimeout
         queue = DispatchQueue(label: "io.github.alan13367.OpenSnapX.mcp.connection.\(descriptor)")
-        writeQueue = DispatchQueue(label: "io.github.alan13367.OpenSnapX.mcp.writer.\(descriptor)")
         session = MCPClientSession(toolHandler: toolHandler, onToolActivity: onToolActivity)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     }
 
     func start() {
+        // MSG_DONTWAIT alone does not prevent blocking AF_UNIX sends on macOS.
+        // A blocked writer would also prevent this queue from delivering its timeout.
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            stateLock.withLock { closed = true }
+            Darwin.close(descriptor)
+            onClose?()
+            onClose = nil
+            return
+        }
+
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
         source.setEventHandler { [weak self] in self?.readAvailableBytes() }
         source.setCancelHandler { [descriptor] in Darwin.close(descriptor) }
@@ -394,52 +400,50 @@ private final class MCPUnixConnection: @unchecked Sendable {
     }
 
     func close() {
-        stateLock.lock()
-        guard !closed else {
-            stateLock.unlock()
-            return
+        let shouldClose = stateLock.withLock {
+            if closed { return false }
+            closed = true
+            return true
         }
-        closed = true
-        stateLock.unlock()
-
-        _ = Darwin.shutdown(descriptor, SHUT_RDWR)
-        queue.async { [self] in finishClosing() }
+        if shouldClose { queue.async { [self] in finishClosing() } }
     }
 
     private func finishClosing() {
-        source?.cancel()
-        source = nil
+        _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+        writeSource?.cancel()
+        writeSource = nil
+        writeTimer?.cancel()
+        writeTimer = nil
+        response = nil
+        stateLock.withLock { queuedWriteBytes = 0 }
+        writeContinuation?.resume(throwing: CancellationError())
+        writeContinuation = nil
         processingGeneration &+= 1
         processingTask?.cancel()
         processingTask = nil
         pendingMessages.removeAll()
         buffer.removeAll(keepingCapacity: false)
+        // This queue has quiesced every writer before the read source closes the FD.
+        source?.cancel()
+        source = nil
         onClose?()
         onClose = nil
     }
 
+    private var isClosed: Bool { stateLock.withLock { closed } }
+
     private func readAvailableBytes() {
         guard !isClosed else { return }
-        var bytes = [UInt8](repeating: 0, count: 64 * 1_024)
-        while true {
+        var bytes = [UInt8](repeating: 0, count: 64 * 1024)
+        while !isClosed {
             let count = Darwin.recv(descriptor, &bytes, bytes.count, MSG_DONTWAIT)
             if count > 0 {
                 buffer.append(bytes, count: count)
-                guard processCompleteLines(), buffer.count <= maximumRequestBytes else {
-                    close()
-                    return
-                }
-            } else if count == 0 {
-                close()
-                return
-            } else if errno == EINTR {
-                continue
-            } else if errno == EAGAIN || errno == EWOULDBLOCK {
-                return
-            } else {
-                close()
-                return
-            }
+                guard processCompleteLines(), buffer.count <= maximumRequestBytes else { close(); return }
+            } else if count == 0 { close(); return }
+            else if errno == EINTR { continue }
+            else if errno == EAGAIN || errno == EWOULDBLOCK { return }
+            else { close(); return }
         }
     }
 
@@ -450,9 +454,7 @@ private final class MCPUnixConnection: @unchecked Sendable {
             if line.last == 0x0D { line.removeLast() }
             guard !line.isEmpty else { continue }
             guard line.count <= maximumRequestBytes,
-                  pendingMessages.count + (processingTask == nil ? 0 : 1) < maximumPendingMessages else {
-                return false
-            }
+                  pendingMessages.count + (processingTask == nil ? 0 : 1) < maximumPendingMessages else { return false }
             pendingMessages.append(line)
             startNextMessageIfNeeded()
         }
@@ -465,52 +467,92 @@ private final class MCPUnixConnection: @unchecked Sendable {
         processingGeneration &+= 1
         let generation = processingGeneration
         processingTask = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            let response = await self.session.handle(line)
-            if !Task.isCancelled, let response { self.send(response) }
+            guard let self else { return }
+            do {
+                try await Self.responseCapacity.run {
+                    try Task.checkCancellation()
+                    if let response = await self.session.handle(line) {
+                        try Task.checkCancellation()
+                        try await self.send(response)
+                    }
+                }
+            } catch { self.close() }
             self.queue.async { [weak self] in
-                guard let self,
-                      self.processingGeneration == generation,
-                      self.processingTask != nil else { return }
+                guard let self, self.processingGeneration == generation, self.processingTask != nil else { return }
                 self.processingTask = nil
                 self.startNextMessageIfNeeded()
             }
         }
     }
 
-    private func send(_ response: Data) {
-        var framed = response
-        framed.append(0x0A)
-        let framedResponse = framed
-        writeQueue.async { [weak self] in
-            guard let self, !self.isClosed else { return }
-            let result = framedResponse.withUnsafeBytes { rawBuffer -> Bool in
-                guard let baseAddress = rawBuffer.baseAddress else { return true }
-                var written = 0
-                while written < rawBuffer.count {
-                    let count = Darwin.write(
-                        self.descriptor,
-                        baseAddress.advanced(by: written),
-                        rawBuffer.count - written
-                    )
-                    if count > 0 {
-                        written += count
-                    } else if count < 0, errno == EINTR {
-                        continue
-                    } else {
-                        return false
+    private func send(_ data: Data) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                queue.async { [self] in
+                    guard !isClosed, data.count <= maximumResponseBytes else {
+                        continuation.resume(throwing: CancellationError())
+                        close()
+                        return
                     }
+                    response = data
+                    responseOffset = 0
+                    writeContinuation = continuation
+                    stateLock.withLock { queuedWriteBytes = data.count + 1 }
+                    flushResponse()
                 }
-                return true
             }
-            if !result { self.close() }
+        } onCancel: { self.close() }
+    }
+
+    private func flushResponse() {
+        guard let response, !isClosed else { return }
+        let initialOffset = responseOffset
+        while !isClosed {
+            let count: Int
+            if responseOffset < response.count {
+                count = response.withUnsafeBytes {
+                    Darwin.send(descriptor, $0.baseAddress!.advanced(by: responseOffset), response.count - responseOffset, MSG_DONTWAIT)
+                }
+            } else {
+                var newline: UInt8 = 0x0A
+                count = Darwin.send(descriptor, &newline, 1, MSG_DONTWAIT)
+                if count == 1 { finishResponse(); return }
+            }
+            if count > 0 { responseOffset += count }
+            else if count < 0, errno == EINTR { continue }
+            else if count < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                awaitWritable(madeProgress: responseOffset > initialOffset)
+                return
+            } else { close(); return }
         }
     }
 
-    private var isClosed: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return closed
+    private func awaitWritable(madeProgress: Bool) {
+        let startsTimer = writeTimer == nil
+        if writeSource == nil {
+            let source = DispatchSource.makeWriteSource(fileDescriptor: descriptor, queue: queue)
+            source.setEventHandler { [weak self] in self?.flushResponse() }
+            writeSource = source
+            source.resume()
+        }
+        if writeTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self] in self?.close() }
+            writeTimer = timer
+            timer.resume()
+        }
+        if startsTimer || madeProgress { writeTimer?.schedule(deadline: .now() + writeIdleTimeout) }
+    }
+
+    private func finishResponse() {
+        writeSource?.cancel()
+        writeSource = nil
+        writeTimer?.cancel()
+        writeTimer = nil
+        response = nil
+        stateLock.withLock { queuedWriteBytes = 0 }
+        writeContinuation?.resume()
+        writeContinuation = nil
     }
 }
 

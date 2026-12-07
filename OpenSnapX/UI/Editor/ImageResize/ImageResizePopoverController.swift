@@ -3,8 +3,8 @@ import AppKit
 @MainActor
 final class ImageResizePopoverController: NSViewController, NSTextFieldDelegate {
     private static let presetScales: [CGFloat] = [0.25, 1.0 / 3.0, 0.5, 1, 2, 4]
-    private static let maximumDimension = 200_000
-    private static let maximumPixelCount = 100_000_000
+    private static let maximumDimension = ImageRenderGeometry.maximumDimension
+    private static let maximumPixelCount = ImageRenderGeometry.maximumPixelCount
 
     private let originalPixelSize: CGSize
     private let currentPixelSize: CGSize

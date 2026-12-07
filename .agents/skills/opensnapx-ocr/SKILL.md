@@ -109,6 +109,8 @@ Returns concise reading-order `text` plus basic window and capture metadata. Opt
 
 Captures made through MCP are held in memory only. They are not opened in the editor, copied to the clipboard, or added to OpenSnapX history.
 
+Responses are delivered in order with bounded buffering. Read replies promptly: a connection stalled for 30 seconds is closed. At most two responses are generated or delivered concurrently across clients, with a 192 MiB serialized-response limit each. Reconnect after a transport disconnect; for large images, retry without `include_screenshot`. Captures queued on a disconnected client are cancelled before starting.
+
 ## Error handling
 
 - `screen_recording_permission_required`: Ask the user to open OpenSnapX Settings, grant Screen Recording access, and retry. A restart may be required by macOS after changing permission.
@@ -117,6 +119,7 @@ Captures made through MCP are held in memory only. They are not opened in the ed
 - `invalid_arguments`: Correct the targeting mode or normalized region; do not combine `window_id` with query targeting.
 - `window_discovery_failed`: Verify OpenSnapX is running and permission has not been revoked, then retry once.
 - `capture_or_ocr_failed`: Refresh the window list and retry once. If it still fails, report the error instead of activating or manipulating the app.
+- `request_cancelled`: The request was cancelled before completing. Retry only if the capture is still needed.
 - `screenshot_too_large`: Retry with `include_screenshot: false`; OCR and metadata can still be returned.
 - Connector says OpenSnapX is not installed or launchable: Install/open the app, then retry.
 - Connector says Local MCP is disabled: Open **Settings → AI Agents** and enable it.

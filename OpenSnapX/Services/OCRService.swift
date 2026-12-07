@@ -8,7 +8,7 @@ protocol OCRService: Sendable {
 
 struct VisionOCRService: OCRService {
     func recognize(_ image: ImagePayload) async throws -> [OCRResult] {
-        try await Task.detached(priority: .userInitiated) {
+        try await CancellableWorker.run {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
@@ -25,7 +25,7 @@ struct VisionOCRService: OCRService {
                 )
             }
             return Self.readingOrder(results)
-        }.value
+        }
     }
 
     static func topLeftNormalizedBounds(fromVisionBounds bounds: CGRect) -> CGRect {
@@ -38,11 +38,32 @@ struct VisionOCRService: OCRService {
     }
 
     static func readingOrder(_ results: [OCRResult]) -> [OCRResult] {
-        results.sorted {
+        // Anchor each row to its first (topmost) item. Pairwise fuzzy comparisons
+        // are not transitive and therefore cannot be used as a sort comparator.
+        let vertical = results.sorted {
+            let lhs = $0.normalizedBounds.cgRect
+            let rhs = $1.normalizedBounds.cgRect
+            if lhs.minY != rhs.minY { return lhs.minY < rhs.minY }
+            if lhs.minX != rhs.minX { return lhs.minX < rhs.minX }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+        var rows: [[OCRResult]] = []
+        for result in vertical {
+            if let anchor = rows.last?.first,
+               result.normalizedBounds.cgRect.minY - anchor.normalizedBounds.cgRect.minY <= 0.015 {
+                rows[rows.count - 1].append(result)
+            } else {
+                rows.append([result])
+            }
+        }
+        return rows.flatMap { row in
+            row.sorted {
                 let lhs = $0.normalizedBounds.cgRect
                 let rhs = $1.normalizedBounds.cgRect
-                if abs(lhs.minY - rhs.minY) > 0.015 { return lhs.minY < rhs.minY }
-                return lhs.minX < rhs.minX
+                if lhs.minX != rhs.minX { return lhs.minX < rhs.minX }
+                if lhs.minY != rhs.minY { return lhs.minY < rhs.minY }
+                return $0.id.uuidString < $1.id.uuidString
             }
+        }
     }
 }

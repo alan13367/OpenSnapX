@@ -7,8 +7,11 @@ final class ScrollingCaptureController {
     private var panel: NSPanel?
     private var statusLabel: NSTextField?
     private var captureTask: Task<Void, Never>?
+    private var stitchTask: Task<Void, Never>?
+    private var generation = UUID()
     private var frames: [ImagePayload] = []
     private var fingerprints: [UInt64] = []
+    private var matches: [ScrollStitchMatch] = []
     private var captureBudget: ScrollingCaptureBudget
     private var continuation: CheckedContinuation<ImagePayload, Error>?
     private var request: CaptureRequest?
@@ -29,12 +32,18 @@ final class ScrollingCaptureController {
         self.request = request
         frames = []
         fingerprints = []
+        matches = []
         captureBudget = ScrollingCaptureBudget(maximumWorkingBytes: captureBudget.maximumWorkingBytes)
         finished = false
+        generation = UUID()
         showHUD()
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            captureTask = Task { [weak self] in await self?.captureLoop() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                captureTask = Task { [weak self] in await self?.captureLoop() }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel() }
         }
     }
 
@@ -54,33 +63,43 @@ final class ScrollingCaptureController {
         }
 
         let capturedFrames = frames
+        let acceptedMatches = matches
         frames.removeAll()
         fingerprints.removeAll()
+        matches.removeAll()
         captureBudget = ScrollingCaptureBudget(maximumWorkingBytes: captureBudget.maximumWorkingBytes)
         let engine = self.engine
-        Task {
+        let generation = self.generation
+        stitchTask = Task {
             do {
-                let image = try await Task.detached(priority: .userInitiated) {
-                    try engine.stitch(capturedFrames)
-                }.value
+                let image = try await CancellableWorker.run {
+                    try engine.stitch(capturedFrames, matches: acceptedMatches)
+                }
+                guard self.generation == generation else { return }
                 continuation?.resume(returning: image)
             } catch {
+                guard self.generation == generation else { return }
                 continuation?.resume(throwing: error)
             }
             continuation = nil
+            stitchTask = nil
         }
     }
 
     func cancel() {
-        guard !finished, continuation != nil || panel != nil else { return }
+        guard continuation != nil || panel != nil || stitchTask != nil else { return }
+        generation = UUID()
         finished = true
         captureTask?.cancel()
+        stitchTask?.cancel()
+        stitchTask = nil
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
         statusLabel = nil
         frames.removeAll()
         fingerprints.removeAll()
+        matches.removeAll()
         captureBudget = ScrollingCaptureBudget(maximumWorkingBytes: captureBudget.maximumWorkingBytes)
         continuation?.resume(throwing: OpenSnapXError.selectionCancelled)
         continuation = nil
@@ -91,6 +110,12 @@ final class ScrollingCaptureController {
         var failedMatches = 0
         while !Task.isCancelled, frames.count < 80 {
             do {
+                if let previous = frames.last,
+                   !captureBudget.canAcquireFrame(width: previous.image.width, height: previous.image.height, bytesPerRow: previous.image.bytesPerRow) {
+                    statusLabel?.stringValue = "Maximum safe length reached"
+                    finish()
+                    return
+                }
                 let result = try await captureService.capture(request)
                 guard !Task.isCancelled else { return }
                 let payload = ImagePayload(image: result.image)
@@ -99,9 +124,9 @@ final class ScrollingCaptureController {
                     if let previous = frames.last {
                         do {
                             let engine = self.engine
-                            let match = try await Task.detached(priority: .userInitiated) {
+                            let match = try await CancellableWorker.run {
                                 try engine.match(previous: previous, next: payload)
-                            }.value
+                            }
                             guard !Task.isCancelled else { return }
                             guard captureBudget.reserveFrame(
                                 width: result.image.width,
@@ -116,6 +141,7 @@ final class ScrollingCaptureController {
                                 return
                             }
                             failedMatches = 0
+                            matches.append(match)
                             frames.append(payload)
                             fingerprints.append(fingerprint)
                         } catch {

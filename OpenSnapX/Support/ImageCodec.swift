@@ -90,6 +90,7 @@ enum ImageCodec {
     }
 
     static func resized(_ image: CGImage, to pixelSize: CGSize) throws -> CGImage {
+        try ImageRenderGeometry.validate(pixelSize)
         guard pixelSize.width.isFinite, pixelSize.height.isFinite,
               pixelSize.width >= 1, pixelSize.height >= 1,
               pixelSize.width <= CGFloat(Int.max), pixelSize.height <= CGFloat(Int.max) else {

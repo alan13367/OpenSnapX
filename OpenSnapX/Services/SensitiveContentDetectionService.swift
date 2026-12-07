@@ -96,7 +96,7 @@ struct VisionSensitiveContentDetectionService: SensitiveContentDetectionService 
     }
 
     private static func scan(_ image: CGImage) async throws -> VisionScan {
-        try await Task.detached(priority: .userInitiated) {
+        try await CancellableWorker.run {
             try Task.checkCancellation()
             let textRequest = VNRecognizeTextRequest()
             textRequest.recognitionLevel = .accurate
@@ -144,7 +144,7 @@ struct VisionSensitiveContentDetectionService: SensitiveContentDetectionService 
                 findings.append(StandardFinding(category: .face, normalizedBounds: bounds, text: "Face"))
             }
             return VisionScan(findings: findings, lines: lines)
-        }.value
+        }
     }
 
     struct TextMatch: Equatable, Sendable {

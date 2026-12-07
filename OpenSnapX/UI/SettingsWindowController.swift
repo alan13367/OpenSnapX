@@ -24,6 +24,8 @@ final class SettingsWindowController: NSWindowController {
     private let exportFormat = NSPopUpButton()
     private let jpegQuality = NSSlider(value: 90, minValue: 10, maxValue: 100, target: nil, action: nil)
     private let jpegQualityLabel = NSTextField(labelWithString: "90%")
+    private var jpegQualitySeparator: NSView?
+    private var jpegQualityRow: NSView?
     private let mcpEnabled = NSButton(checkboxWithTitle: "Enable local MCP for AI agents", target: nil, action: nil)
     private let mcpStatus = NSTextField(labelWithString: "Off")
     private let smartRedactAppleIntelligence = NSButton(
@@ -74,7 +76,7 @@ final class SettingsWindowController: NSWindowController {
         )
         window.title = "OpenSnapX Settings"
         window.isMovableByWindowBackground = true
-        window.minSize = NSSize(width: 720, height: 740)
+        window.minSize = NSSize(width: 720, height: 520)
         window.backgroundColor = .windowBackgroundColor
         super.init(window: window)
         configure()
@@ -347,19 +349,24 @@ final class SettingsWindowController: NSWindowController {
         )
         let qualityControls = horizontalStack([jpegQuality, jpegQualityLabel], spacing: 8)
         qualityControls.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        let qualitySeparator = insetSeparator()
+        let qualityRow = preferenceRow(
+            "JPEG quality",
+            detail: "Used when saving or sharing JPEG files",
+            control: qualityControls
+        )
+        jpegQualitySeparator = qualitySeparator
+        jpegQualityRow = qualityRow
         let options = verticalStack([
             preferenceRow(
                 "Default format",
                 detail: "PNG is lossless; JPEG produces smaller files",
                 control: exportFormat
             ),
-            insetSeparator(),
-            preferenceRow(
-                "JPEG quality",
-                detail: "Used when saving or sharing JPEG files",
-                control: qualityControls
-            )
+            qualitySeparator,
+            qualityRow
         ], spacing: 0)
+        updateExportControls()
         return verticalStack([heading, options], spacing: 10)
     }
 
@@ -434,7 +441,7 @@ final class SettingsWindowController: NSWindowController {
         )
 
         mcpEnabled.font = .systemFont(ofSize: 13)
-        mcpEnabled.toolTip = "Allow local MCP clients running as your macOS user to list and capture non-focused windows"
+        mcpEnabled.toolTip = "Allow local MCP clients running as your macOS user to list and capture non-focused windows. Responses are buffered within limits; stalled readers are disconnected after 30 seconds."
         mcpEnabled.setAccessibilityHelp(mcpEnabled.toolTip)
         mcpStatus.font = .systemFont(ofSize: 11, weight: .medium)
         mcpStatus.alignment = .right
@@ -508,35 +515,39 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func preferenceRow(_ title: String, detail: String, control: NSView) -> NSView {
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        let detailLabel = NSTextField(labelWithString: detail)
-        detailLabel.font = .systemFont(ofSize: 11)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingTail
-
-        let labels = verticalStack([titleLabel, detailLabel], spacing: 2)
-        labels.widthAnchor.constraint(equalToConstant: 218).isActive = true
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = horizontalStack([labels, control, spacer], spacing: 16)
+        let labels = flexibleLabelColumn(title: title, detail: detail)
+        control.setContentHuggingPriority(.required, for: .horizontal)
+        control.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = horizontalStack([labels, control], spacing: 16)
+        row.distribution = .fill
         row.alignment = .centerY
         row.edgeInsets = NSEdgeInsets(top: 6, left: 34, bottom: 6, right: 0)
-        row.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        row.setContentHuggingPriority(.required, for: .vertical)
+        row.setContentCompressionResistancePriority(.required, for: .vertical)
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
         return row
+    }
+
+    private func flexibleLabelColumn(title: String, detail: String) -> NSStackView {
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let detailLabel = NSTextField(wrappingLabelWithString: detail)
+        detailLabel.font = .systemFont(ofSize: 11)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byWordWrapping
+        detailLabel.toolTip = detail
+        detailLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let labels = verticalStack([titleLabel, detailLabel], spacing: 2)
+        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return labels
     }
 
     private func shortcutRow(for action: ShortcutAction) -> NSView {
         let icon = symbolView(action.symbolName, size: 14, color: .secondaryLabelColor)
 
-        let title = NSTextField(labelWithString: action.title)
-        title.font = .systemFont(ofSize: 13, weight: .medium)
-        let detail = NSTextField(labelWithString: action.detail)
-        detail.font = .systemFont(ofSize: 11)
-        detail.textColor = .secondaryLabelColor
-        detail.lineBreakMode = .byTruncatingTail
-        let labels = verticalStack([title, detail], spacing: 2)
-        labels.widthAnchor.constraint(equalToConstant: 224).isActive = true
+        let labels = flexibleLabelColumn(title: action.title, detail: action.detail)
 
         let recorder = ShortcutRecorderControl(shortcut: settings.shortcut(for: action))
         recorder.onChange = { [weak self] shortcut in
@@ -554,12 +565,19 @@ final class SettingsWindowController: NSWindowController {
         status.widthAnchor.constraint(equalToConstant: 96).isActive = true
         shortcutStatusLabels[action] = status
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = horizontalStack([icon, labels, recorder, status, spacer], spacing: 10)
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        recorder.setContentHuggingPriority(.required, for: .horizontal)
+        recorder.setContentCompressionResistancePriority(.required, for: .horizontal)
+        status.setContentHuggingPriority(.required, for: .horizontal)
+        status.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = horizontalStack([icon, labels, recorder, status], spacing: 10)
+        row.distribution = .fill
         row.alignment = .centerY
         row.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
-        row.heightAnchor.constraint(equalToConstant: 47).isActive = true
+        row.setContentHuggingPriority(.required, for: .vertical)
+        row.setContentCompressionResistancePriority(.required, for: .vertical)
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 47).isActive = true
         return row
     }
 
@@ -644,8 +662,9 @@ final class SettingsWindowController: NSWindowController {
     private func updateExportControls() {
         jpegQuality.doubleValue = settings.jpegQuality * 100
         jpegQualityLabel.stringValue = "\(Int((settings.jpegQuality * 100).rounded()))%"
-        jpegQuality.isEnabled = settings.exportFormat == .jpeg
-        jpegQualityLabel.textColor = jpegQuality.isEnabled ? .labelColor : .disabledControlTextColor
+        let showsJPEGQuality = settings.exportFormat == .jpeg
+        jpegQualityRow?.isHidden = !showsJPEGQuality
+        jpegQualitySeparator?.isHidden = !showsJPEGQuality
     }
 
     @objc private func historyRetentionSelectionChanged() {

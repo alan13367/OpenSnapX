@@ -7,13 +7,19 @@ final class HistoryWindowController: NSWindowController, NSCollectionViewDataSou
     var onPin: ((UUID) -> Void)?
     var onDelete: (([UUID]) -> Void)?
 
-    private var sessions: [CaptureSession] = []
-    private var thumbnails: [UUID: CGImage] = [:]
+    private var sessions: [HistorySummary] = []
+    private let historyStore: any HistoryStore
+    private let thumbnails = NSCache<NSString, CGImage>()
+    private let thumbnailLimiter = AsyncWorkLimiter(limit: 3)
+    private var requests: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private let collectionView = NSCollectionView()
     private let emptyLabel = NSTextField(labelWithString: "No recent captures")
     private var toolbarItems: [NSToolbarItem.Identifier: NSToolbarItem] = [:]
 
-    init() {
+    init(historyStore: any HistoryStore = LocalHistoryStore()) {
+        self.historyStore = historyStore
+        thumbnails.totalCostLimit = 16 * 1024 * 1024
+        thumbnails.countLimit = 96
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 860, height: 620),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -28,20 +34,66 @@ final class HistoryWindowController: NSWindowController, NSCollectionViewDataSou
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ sessions: [CaptureSession], thumbnails: [UUID: CGImage] = [:]) {
+    deinit { for request in requests.values { request.task.cancel() } }
+
+    func update(_ sessions: [HistorySummary]) {
+        let selected = Set(selectedIDs())
+        let old = self.sessions
         self.sessions = sessions
-        self.thumbnails = thumbnails
-        collectionView.selectionIndexPaths = []
-        collectionView.reloadData()
+        let changedIDs = old.map(\.id) != sessions.map(\.id)
+        for (id, request) in Array(requests) {
+            let previous = old.first { $0.id == id }?.thumbnailKey
+            let current = sessions.first { $0.id == id }?.thumbnailKey
+            if current == nil || current != previous {
+                request.task.cancel()
+                requests[id] = nil
+            }
+        }
+        if changedIDs {
+            collectionView.reloadData()
+        } else {
+            let changed = Set(sessions.indices.filter { old[$0].thumbnailKey != sessions[$0].thumbnailKey }.map { IndexPath(item: $0, section: 0) })
+            if !changed.isEmpty { collectionView.reloadItems(at: changed) }
+        }
+        collectionView.selectionIndexPaths = Set(sessions.indices.filter { selected.contains(sessions[$0].id) }.map { IndexPath(item: $0, section: 0) })
         emptyLabel.isHidden = !sessions.isEmpty
         updateSelectionActions()
     }
 
-    func update(session: CaptureSession, thumbnail: CGImage) {
-        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+    @discardableResult
+    func update(session: HistorySummary, thumbnail: CGImage) -> Bool {
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return false }
         sessions[index] = session
-        thumbnails[session.id] = thumbnail
+        thumbnails.setObject(thumbnail, forKey: session.thumbnailKey as NSString, cost: thumbnail.bytesPerRow * thumbnail.height)
         collectionView.reloadItems(at: [IndexPath(item: index, section: 0)])
+        return true
+    }
+
+    private func requestThumbnail(_ session: HistorySummary) {
+        guard requests[session.id] == nil else { return }
+        let token = UUID()
+        let store = historyStore
+        let limiter = thumbnailLimiter
+        let task = Task { [weak self] in
+            do {
+                let loaded = try await limiter.run {
+                    for _ in 0..<3 {
+                        try Task.checkCancellation()
+                        let before = try await store.summary(id: session.id)
+                        let image = try await store.thumbnail(id: session.id)
+                        let after = try await store.summary(id: session.id)
+                        if before.thumbnailKey == after.thumbnailKey { return (after, image) }
+                    }
+                    throw CancellationError()
+                }
+                guard !Task.isCancelled, let self, self.requests[session.id]?.token == token else { return }
+                self.requests[session.id] = nil
+                self.update(session: loaded.0, thumbnail: loaded.1.image)
+            } catch {
+                if let self, self.requests[session.id]?.token == token { self.requests[session.id] = nil }
+            }
+        }
+        requests[session.id] = (token, task)
     }
 
     func show() {
@@ -57,8 +109,16 @@ final class HistoryWindowController: NSWindowController, NSCollectionViewDataSou
     func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
         let item = collectionView.makeItem(withIdentifier: HistoryItem.identifier, for: indexPath) as! HistoryItem
         let session = sessions[indexPath.item]
-        item.configure(session: session, image: thumbnails[session.id])
+        let image = thumbnails.object(forKey: session.thumbnailKey as NSString)
+        item.configure(session: session, image: image)
+        if image == nil { requestThumbnail(session) }
         return item
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem, forRepresentedObjectAt indexPath: IndexPath) {
+        guard let summary = item.representedObject as? HistorySummary else { return }
+        let id = summary.id
+        requests.removeValue(forKey: id)?.task.cancel()
     }
 
     func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
@@ -218,7 +278,8 @@ private final class HistoryItem: NSCollectionViewItem {
         didSet { view.layer?.borderColor = isSelected ? NSColor.controlAccentColor.cgColor : NSColor.separatorColor.cgColor; view.layer?.borderWidth = isSelected ? 2 : 1 }
     }
 
-    func configure(session: CaptureSession, image: CGImage?) {
+    func configure(session: HistorySummary, image: CGImage?) {
+        representedObject = session
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
         titleLabel.stringValue = formatter.localizedString(for: session.manifest.createdAt, relativeTo: Date())
